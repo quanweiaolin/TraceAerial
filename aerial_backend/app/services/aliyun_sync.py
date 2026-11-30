@@ -688,7 +688,7 @@ async def _handle_reupload(
     )
 
     # 2026-10-28新加：这次重新上传离"当初判定完成"已经超过稳定期阈值
-    # (settings.aliyun_stability_scans_required * 心跳间隔，眼下是10天，
+    # (settings.aliyun_stability_scans_required * 心跳间隔，眼下是5天，
     # 跟/aliyun/folders-ready用的是同一个算法，以后改配置两边自动一起变)，
     # 说明飞手不是"刚传完、隔几个小时又补了点"这种正常节奏，而是系统/团队
     # 都已经把这个文件夹当成"早就完事了"很久之后又冒出来，更可能是飞手
