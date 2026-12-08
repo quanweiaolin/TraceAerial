@@ -10,8 +10,12 @@
 # 用法(建议用绝对路径，因为cron不会按交互shell的方式设置PATH/cwd)：
 #   /path/to/backup_database.sh [备份目录，默认/mnt/Expansion2/pg_backups] [保留天数，默认7]
 #
-# crontab里加一行(每天凌晨3点跑一次，日志追加写入同目录下的backup.log)：
+# crontab里加两行(日志都追加写入同目录下的backup.log)：
 #   0 3 * * * /home/quanwei/Workspace/TraceAerial/aerial_backend/scripts/backup_database.sh >> /mnt/Expansion2/pg_backups/backup.log 2>&1
+#   @reboot /home/quanwei/Workspace/TraceAerial/aerial_backend/scripts/backup_database.sh >> /mnt/Expansion2/pg_backups/backup.log 2>&1
+# 加@reboot是因为普通cron在机器关机的那个时间点(比如周末)不会"补跑"，
+# 直接跳过那一天——@reboot在每次开机时额外触发一次，下面"今天已经备份过
+# 就跳过"的检查保证开机补跑和正常凌晨3点跑不会同一天重复备份两次。
 
 set -euo pipefail
 
@@ -34,6 +38,12 @@ fi
 DB_URL="${RAW_URL/postgresql+asyncpg:\/\//postgresql:\/\/}"
 
 mkdir -p "$BACKUP_DIR"
+
+TODAY="$(date +%Y%m%d)"
+if ls "$BACKUP_DIR"/aerial_db_"${TODAY}"_*.dump >/dev/null 2>&1; then
+    echo "[$(date -Is)] 今天($TODAY)已经备份过，跳过(这次大概率是@reboot触发的，当天凌晨3点那次已经跑过了)"
+    exit 0
+fi
 
 TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
 OUT_FILE="$BACKUP_DIR/aerial_db_${TIMESTAMP}.dump"
