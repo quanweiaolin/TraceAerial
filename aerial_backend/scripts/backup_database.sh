@@ -39,7 +39,13 @@ TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
 OUT_FILE="$BACKUP_DIR/aerial_db_${TIMESTAMP}.dump"
 
 echo "[$(date -Is)] 开始备份到 $OUT_FILE"
-pg_dump -Fc -d "$DB_URL" -f "$OUT_FILE"
+# -n只指定aerial/public两个schema：这个Postgres实例上还跑着别的团队的
+# schema(比如mlflow_schema)，这个DB用户没权限读，不加-n限定的话pg_dump
+# 默认尝试dump它看得到的全部schema，会在LOCK TABLE那一步直接报权限错误
+# 失败退出(2026-12-08生产端实测确认)。我们的表都在aerial这个schema里
+# (见各处迁移文件开头的SET search_path TO aerial, public)，只备份这两个
+# 既够用也避免了权限问题。
+pg_dump -Fc -n aerial -n public -d "$DB_URL" -f "$OUT_FILE"
 echo "[$(date -Is)] 备份完成，大小: $(du -h "$OUT_FILE" | cut -f1)"
 
 # 清理超过RETENTION_DAYS天的旧备份——按文件mtime判断，这些文件只由这个
