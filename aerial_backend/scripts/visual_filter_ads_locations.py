@@ -233,11 +233,22 @@ async def cluster_visually(
     unstable: list[Video] = []
     for candidate in by_duration:
         tag = f"{tag_prefix}_r{round_no}_cand{candidate.sha256.hex()[:10]}"
-        candidate_frames = await asyncio.to_thread(extract_three_frames, candidate.storage_path, frames_dir, tag)
+        async with semaphore:
+            # 2026-12-10补：挑锚点这步虽然在单个location内部是串行的，
+            # 但现在是跨location并发跑cluster_visually，每个location各自
+            # 串行挑锚点这步如果不包进同一个semaphore，叠加起来实际并发
+            # ffmpeg数会远超预期的concurrency——必须跟_extract_and_match
+            # 抢同一个池子，才能保证"同一时刻全局最多concurrency个重活"
+            # 这个约束在任何阶段都成立
+            candidate_frames = await asyncio.to_thread(extract_three_frames, candidate.storage_path, frames_dir, tag)
+            if candidate_frames is not None:
+                is_consistent = await asyncio.to_thread(frames_self_consistent, candidate_frames)
+            else:
+                is_consistent = False
         if candidate_frames is None:
             extract_failed += 1
             continue
-        if await asyncio.to_thread(frames_self_consistent, candidate_frames):
+        if is_consistent:
             candidate.visual_stable = True
             anchor, anchor_frames = candidate, candidate_frames
             break
