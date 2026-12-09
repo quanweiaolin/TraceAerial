@@ -59,6 +59,7 @@ with_auto_acceptance一致，2026-12-09确认过两边口径对得上，不用�
 """
 import argparse
 import asyncio
+import shutil
 import string
 import subprocess
 import sys
@@ -76,27 +77,68 @@ from app.db import SessionContext  # noqa: E402
 from app.models import Location, Video  # noqa: E402
 from app.services.location_history import record_change  # noqa: E402
 from app.services.location_visual_match import compare_frames  # noqa: E402
+from app.services.notifier import send_feishu_message  # noqa: E402
 from app.services.video_metadata import probe_video  # noqa: E402
 
 _FRAME_POSITIONS = ("first", "middle", "last")
 _MAX_ROUNDS = 20  # 防御性上限，正常情况不会跑到这么多轮
+_EXTRACT_RETRIES = 3  # NAS网络抖动/短线导致的抽帧失败，重试几次再放弃
+_RETRY_BACKOFF_SECONDS = 2.0
+
+PREFIX_LOCATION_CLUSTERING = "【地点聚类】"
+# 一个location视觉拆出超过这个数量的子location，说明这个GPS簇本身可能
+# 混了好几个真实地方(不只是个别视频拍差了)，直接飞书提醒人去看，不等到
+# 更夸张的数字(2026-12-09跟人确认，先定5，不是之前讨论过的12)
+FRAGMENT_ALERT_THRESHOLD = 5
+
+# 锚点帧缓存的持久化目录——本地盘(不是NAS网络挂载)，暂时先放这里，以后
+# 跟NAS管理同学对齐后只用改这一个常量，不用改调用它的逻辑
+FRAMES_STORAGE_DIR = Path("/mnt/Expansion2/location_representative_frames")
+
+
+def _is_valid_image(path: str) -> bool:
+    """只看文件存在、非空不够——NAS网络抖动可能生成一个"看起来存在"但
+    内容被截断/损坏的文件(比如ffmpeg还没写完连接就断了)。这里用cv2真的
+    解码一遍，解不出来就算无效，逼着调用方重试，而不是把一张坏图喂给
+    后面的SIFT比对(SIFT对坏图通常是直接找不到关键点，不会报错，容易
+    被误判成"真的对不上"而不是"图本身就有问题")。"""
+    import cv2
+
+    if not Path(path).is_file() or Path(path).stat().st_size == 0:
+        return False
+    img = cv2.imread(path)
+    return img is not None
 
 
 def extract_frame_at(video_path: str, timestamp_seconds: float, output_path: str) -> None:
     """跟backfill_visual_match_group.py同一个小变体：加-ss定位到指定秒数，
-    不改共享的生产函数`location_visual_match.extract_frame`(那个只截第一帧)。"""
-    try:
-        proc = subprocess.run(
-            [
-                "ffmpeg", "-y", "-ss", str(max(timestamp_seconds, 0.0)),
-                "-i", str(video_path), "-vframes", "1", "-q:v", "2", str(output_path),
-            ],
-            capture_output=True, text=True, timeout=30,
-        )
-    except (subprocess.SubprocessError, OSError) as exc:
-        raise ValueError(f"截图提取失败: {exc}") from exc
-    if proc.returncode != 0 or not Path(output_path).is_file():
-        raise ValueError(f"截图提取失败: {proc.stderr}")
+    不改共享的生产函数`location_visual_match.extract_frame`(那个只截第一帧)。
+
+    2026-12-09加重试：NAS是网络挂载，短暂的网络抖动/短线会让单次ffmpeg
+    调用失败或者产出截断的坏图——这个脚本抽出来的帧要长期当"锚点"反复复用
+    (见Location.representative_frame_path)，宁可多试几次、慢一点，也不能
+    把一次偶然的网络抖动误判成"这条视频/这一帧真的有问题"。"""
+    last_error: str | None = None
+    for attempt in range(1, _EXTRACT_RETRIES + 1):
+        try:
+            proc = subprocess.run(
+                [
+                    "ffmpeg", "-y", "-ss", str(max(timestamp_seconds, 0.0)),
+                    "-i", str(video_path), "-vframes", "1", "-q:v", "2", str(output_path),
+                ],
+                capture_output=True, text=True, timeout=30,
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
+            last_error = str(exc)
+        else:
+            if proc.returncode == 0 and _is_valid_image(output_path):
+                return
+            last_error = proc.stderr or "ffmpeg返回非0或产出的图片解不出来(可能是截断的坏图)"
+        if attempt < _EXTRACT_RETRIES:
+            import time
+
+            time.sleep(_RETRY_BACKOFF_SECONDS)
+    raise ValueError(f"截图提取失败(重试{_EXTRACT_RETRIES}次仍失败): {last_error}")
 
 
 def extract_three_frames(video_path: str, frames_dir: str, tag: str) -> dict[str, str] | None:
@@ -109,7 +151,8 @@ def extract_three_frames(video_path: str, frames_dir: str, tag: str) -> dict[str
         frame_path = str(Path(frames_dir) / f"{tag}_{position}.jpg")
         try:
             extract_frame_at(video_path, timestamps[position], frame_path)
-        except ValueError:
+        except ValueError as exc:
+            print(f"      [警告] {tag}_{position} 抽帧失败: {exc}", flush=True)
             continue
         frames[position] = frame_path
     return frames if len(frames) == 3 else None
@@ -135,6 +178,7 @@ def matches_anchor(anchor_frames: dict[str, str], video_frames: dict[str, str]) 
 @dataclass
 class Group:
     anchor: Video
+    anchor_frames: dict[str, str]  # 锚点的首/中/尾三帧临时路径，用来持久化缓存
     members: list[Video]
     round_no: int  # 第1轮(=1)留在原location，第2轮起新建location
 
@@ -166,7 +210,7 @@ def cluster_visually(
         print(
             f"    [第{round_no}轮] 池子里{len(pool)}条视频，找不到任何能自检通过的锚点"
             f"(候选都抽帧失败或自己三帧对不上)，原样保留，需要人工看"
-        )
+        , flush=True)
         return [], pool
 
     matched = [anchor]
@@ -185,14 +229,33 @@ def cluster_visually(
     print(
         f"    [第{round_no}轮] 锚点={anchor.sha256.hex()[:10]}，本组{len(matched)}条，"
         f"剩余游离{len(unmatched)}条"
-    )
-    groups = [Group(anchor=anchor, members=matched, round_no=round_no)]
+    , flush=True)
+    groups = [Group(anchor=anchor, anchor_frames=anchor_frames, members=matched, round_no=round_no)]
 
     if len(unmatched) >= 2 and round_no < _MAX_ROUNDS:
         sub_groups, residual = cluster_visually(unmatched, frames_dir, tag_prefix, round_no + 1)
         groups.extend(sub_groups)
         return groups, residual
     return groups, unmatched
+
+
+def persist_representative_frames(site: str, anchor_frames: dict[str, str]) -> dict[str, str]:
+    """把锚点三帧从临时目录拷贝到持久化目录(FRAMES_STORAGE_DIR)，文件名用
+    site打头，不会跟别的location冲突；返回新路径，写进Location.
+    representative_frames。拷贝失败(比如目录没权限/磁盘问题)不抛异常中断
+    整个脚本——这是锦上添花的缓存，不是这次拆分/重组本身的必要条件，拷贝
+    失败只打印警告，下次视觉检查会被迫重新抽帧，但不影响这次的分组结果。"""
+    FRAMES_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+    saved: dict[str, str] = {}
+    for position, src in anchor_frames.items():
+        dest = FRAMES_STORAGE_DIR / f"{site}_{position}.jpg"
+        try:
+            shutil.copyfile(src, dest)
+        except OSError as exc:
+            print(f"    [警告] {site}的{position}帧持久化失败: {exc}", flush=True)
+            continue
+        saved[position] = str(dest)
+    return saved
 
 
 def _next_letters():
@@ -209,40 +272,59 @@ def _next_letters():
 async def main(apply: bool) -> None:
     frames_dir = Path(f"/tmp/visual_filter_ads_frames_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}")
     frames_dir.mkdir(parents=True, exist_ok=True)
-    print(f"抽出来的帧留存在: {frames_dir}（不会自动清理，方便事后人工核对）")
+    print(f"抽出来的帧留存在: {frames_dir}（不会自动清理，方便事后人工核对）", flush=True)
 
     async with SessionContext() as session:
         result = await session.execute(select(Location).where(Location.site.startswith("ADS_")))
         locations = result.scalars().all()
-        print(f"待检查location数: {len(locations)}")
+        print(f"待检查location数: {len(locations)}", flush=True)
+
+        # 先把每个location的成员数都查出来，按从少到多处理——成员少的
+        # location几秒钟就出结果，能尽早看到进度在动，不用干等着大location
+        # (几百条成员)先跑完才看到第一行输出
+        loc_members: dict[int, list[Video]] = {}
+        for loc in locations:
+            loc_members[loc.id] = (
+                await session.execute(select(Video).where(Video.location_id == loc.id))
+            ).scalars().all()
+        locations = sorted(locations, key=lambda loc: len(loc_members[loc.id]))
 
         total_new_groups = 0
         total_moved = 0
         for loc in locations:
-            members = (
-                await session.execute(select(Video).where(Video.location_id == loc.id))
-            ).scalars().all()
+            members = loc_members[loc.id]
             if len(members) < 2:
                 continue
 
-            print(f"[{loc.site}] {len(members)}个成员")
+            print(f"[{loc.site}] {len(members)}个成员", flush=True)
             groups, residual = cluster_visually(members, str(frames_dir), loc.site)
             if residual:
-                print(f"    最终残留{len(residual)}条未能自动分组，原样留在{loc.site}，不动")
+                print(f"    最终残留{len(residual)}条未能自动分组，原样留在{loc.site}，不动", flush=True)
 
+            new_group_sites: list[str] = []
             letters = _next_letters()
             for group in groups:
                 if group.round_no == 1:
-                    continue  # 第1轮留在原location，不用动
+                    # 第1轮留在原location，不新建行，但锚点帧缓存照样要存
+                    if apply:
+                        loc.representative_frames = persist_representative_frames(
+                            loc.site, group.anchor_frames
+                        )
+                    continue
+
                 new_site = f"{loc.site}{next(letters)}"
+                new_group_sites.append(new_site)
                 total_new_groups += 1
                 print(
                     f"    -> 新建location {new_site}，{len(group.members)}条"
                     f"(锚点{group.anchor.sha256.hex()[:10]})"
-                )
+                , flush=True)
                 if apply:
                     new_location = Location(
                         city=loc.city, site=new_site, threshold_meters=loc.threshold_meters
+                    )
+                    new_location.representative_frames = persist_representative_frames(
+                        new_site, group.anchor_frames
                     )
                     session.add(new_location)
                     await session.flush()
@@ -264,11 +346,21 @@ async def main(apply: bool) -> None:
                         video.location_id = new_location.id
                         total_moved += 1
 
+            if len(new_group_sites) > FRAGMENT_ALERT_THRESHOLD:
+                alert_text = (
+                    f"{PREFIX_LOCATION_CLUSTERING} {loc.site} 下视觉拆分出"
+                    f"{len(new_group_sites)}个子地点，超过{FRAGMENT_ALERT_THRESHOLD}个，"
+                    f"建议人工核实：{', '.join(new_group_sites)}"
+                )
+                print(f"    ⚠️ {alert_text}", flush=True)
+                if apply:
+                    await send_feishu_message(alert_text)
+
         if apply:
             await session.commit()
-            print(f"\n已写入数据库(--apply)：新建{total_new_groups}个location，挪动{total_moved}条视频")
+            print(f"\n已写入数据库(--apply)：新建{total_new_groups}个location，挪动{total_moved}条视频", flush=True)
         else:
-            print(f"\n这是dry-run，会新建{total_new_groups}个location、挪动{total_moved}条视频，确认没问题后加 --apply 重新跑一遍")
+            print(f"\n这是dry-run，会新建{total_new_groups}个location、挪动{total_moved}条视频，确认没问题后加 --apply 重新跑一遍", flush=True)
 
 
 if __name__ == "__main__":

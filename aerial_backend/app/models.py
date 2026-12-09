@@ -154,6 +154,14 @@ class Location(Base):
     representative_video_sha256: Mapped[bytes | None] = mapped_column(
         LargeBinary(32), ForeignKey("videos.sha256")
     )
+    # 2026-12-09加：这个location的锚点视频首/中/尾三帧缓存路径，专门给
+    # 自动视觉一致性检查(scripts/visual_filter_ads_locations.py，以后
+    # 可能接入实时入库流程)用——跟上面representative_frame_path(人工
+    # 复核页面展示用的单张图)是两个不同用途，故意不复用同一个字段。
+    # 形状: {"first": path, "middle": path, "last": path}。路径目前存在
+    # 本地盘/mnt/Expansion2/location_representative_frames/(临时，等跟
+    # NAS管理同学对齐后会统一挪到NAS盘，到时候只改路径前缀)。
+    representative_frames: Mapped[dict | None] = mapped_column(JSONB)
 
 
 class PipelineStage(Base):
