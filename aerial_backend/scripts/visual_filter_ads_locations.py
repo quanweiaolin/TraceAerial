@@ -54,10 +54,13 @@ with_auto_acceptance一致，2026-12-09确认过两边口径对得上，不用�
 只处理`backfill_ads_legacy_locations.py`这批的产出(site以`ADS_`开头)。
 
 用法：
-    uv run python scripts/visual_filter_ads_locations.py
+    uv run python scripts/visual_filter_ads_locations.py [--concurrency 16]
     # 不加--apply是dry-run，打印每个location的分组结果(每组锚点是谁、
     # 成员有哪些、游离池多轮递归的情况)，确认没问题再加--apply正式写
     #     uv run python scripts/visual_filter_ads_locations.py --apply
+    # --concurrency控制同时抽帧/比对几条视频(2026-12-10加，默认16，
+    # 跟refresh_srt_fields.py同一个量级)，这批数据量大、单线程跑一次要
+    # 好几天，production机子上NAS还有别的任务在抢资源，不并发基本跑不完
 """
 import argparse
 import asyncio
@@ -185,13 +188,41 @@ class Group:
     round_no: int  # 第1轮(=1)留在原location，第2轮起新建location
 
 
-def cluster_visually(
-    pool: list[Video], frames_dir: str, tag_prefix: str, round_no: int = 1
+async def _extract_and_match(
+    video: Video,
+    anchor_frames: dict[str, str],
+    frames_dir: str,
+    tag: str,
+    semaphore: asyncio.Semaphore,
+) -> tuple[Video, bool]:
+    """并发worker：抽一条视频的三帧、跟锚点比，丢进asyncio.to_thread里跑
+    (ffmpeg子进程+cv2解码+SIFT都是阻塞调用，不占事件循环)，外层
+    semaphore控制同时跑多少个，避免NAS/CPU被瞬间打满。"""
+    async with semaphore:
+        video_frames = await asyncio.to_thread(extract_three_frames, video.storage_path, frames_dir, tag)
+        if video_frames is None:
+            return video, False
+        ok, _reason = await asyncio.to_thread(matches_anchor, anchor_frames, video_frames)
+        return video, ok
+
+
+async def cluster_visually(
+    pool: list[Video],
+    frames_dir: str,
+    tag_prefix: str,
+    semaphore: asyncio.Semaphore,
+    round_no: int = 1,
 ) -> tuple[list[Group], list[Video], list[Video]]:
     """对一个待分组池递归分组。返回(分出来的组列表, 最终没法自动处理的
     残留视频列表, 因为自检不通过被整条排除出聚类的视频列表)——残留视频
     原样保留在它们目前的location，不动；被排除的视频(visual_stable=False)
-    不参与任何分组，等main()把它们的location_id设回空。"""
+    不参与任何分组，等main()把它们的location_id设回空。
+
+    找锚点那一步(自检、按候选顺序试)保持串行——通常1-2个候选就够，
+    串行开销很小；真正的大头是"剩余成员分别跟锚点比"这一步(大location
+    可能有几百条)，这一步用semaphore控制的并发跑，2026-12-10因为
+    production机子上单线程跑太慢(NAS+另一个无关的ffmpeg任务抢资源)
+    改的。"""
     if len(pool) < 2:
         return [], pool, []  # 不足2条没法谈"簇内一致性"，原样留着
 
@@ -202,11 +233,11 @@ def cluster_visually(
     unstable: list[Video] = []
     for candidate in by_duration:
         tag = f"{tag_prefix}_r{round_no}_cand{candidate.sha256.hex()[:10]}"
-        candidate_frames = extract_three_frames(candidate.storage_path, frames_dir, tag)
+        candidate_frames = await asyncio.to_thread(extract_three_frames, candidate.storage_path, frames_dir, tag)
         if candidate_frames is None:
             extract_failed += 1
             continue
-        if frames_self_consistent(candidate_frames):
+        if await asyncio.to_thread(frames_self_consistent, candidate_frames):
             candidate.visual_stable = True
             anchor, anchor_frames = candidate, candidate_frames
             break
@@ -232,17 +263,17 @@ def cluster_visually(
             , flush=True)
         return [], remaining_pool, unstable
 
+    to_match = [v for v in remaining_pool if v is not anchor]
+    results = await asyncio.gather(*(
+        _extract_and_match(
+            video, anchor_frames, frames_dir,
+            f"{tag_prefix}_r{round_no}_v{video.sha256.hex()[:10]}", semaphore,
+        )
+        for video in to_match
+    ))
     matched = [anchor]
     unmatched = []
-    for video in remaining_pool:
-        if video is anchor:
-            continue
-        tag = f"{tag_prefix}_r{round_no}_v{video.sha256.hex()[:10]}"
-        video_frames = extract_three_frames(video.storage_path, frames_dir, tag)
-        if video_frames is None:
-            unmatched.append(video)
-            continue
-        ok, _reason = matches_anchor(anchor_frames, video_frames)
+    for video, ok in results:
         (matched if ok else unmatched).append(video)
 
     print(
@@ -252,8 +283,8 @@ def cluster_visually(
     groups = [Group(anchor=anchor, anchor_frames=anchor_frames, members=matched, round_no=round_no)]
 
     if len(unmatched) >= 2 and round_no < _MAX_ROUNDS:
-        sub_groups, residual, sub_unstable = cluster_visually(
-            unmatched, frames_dir, tag_prefix, round_no + 1
+        sub_groups, residual, sub_unstable = await cluster_visually(
+            unmatched, frames_dir, tag_prefix, semaphore, round_no + 1
         )
         groups.extend(sub_groups)
         return groups, residual, unstable + sub_unstable
@@ -290,10 +321,12 @@ def _next_letters():
         yield letters
 
 
-async def main(apply: bool) -> None:
+async def main(apply: bool, concurrency: int) -> None:
     frames_dir = Path(f"/tmp/visual_filter_ads_frames_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}")
     frames_dir.mkdir(parents=True, exist_ok=True)
     print(f"抽出来的帧留存在: {frames_dir}（不会自动清理，方便事后人工核对）", flush=True)
+    print(f"并发度={concurrency}", flush=True)
+    semaphore = asyncio.Semaphore(concurrency)
 
     async with SessionContext() as session:
         result = await session.execute(select(Location).where(Location.site.startswith("ADS_")))
@@ -319,7 +352,7 @@ async def main(apply: bool) -> None:
                 continue
 
             print(f"[{loc.site}] {len(members)}个成员", flush=True)
-            groups, residual, unstable = cluster_visually(members, str(frames_dir), loc.site)
+            groups, residual, unstable = await cluster_visually(members, str(frames_dir), loc.site, semaphore)
             if residual:
                 print(f"    最终残留{len(residual)}条未能自动分组，原样留在{loc.site}，不动", flush=True)
             if unstable:
@@ -419,5 +452,10 @@ async def main(apply: bool) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--apply", action="store_true", help="不加这个参数只是dry-run，确认没问题后加这个才真的写入")
+    parser.add_argument(
+        "--concurrency", type=int, default=16,
+        help="同时跑几个视频的抽帧+比对，默认16——跟refresh_srt_fields.py同样的量级，"
+             "NAS扛不住就往下调，想更快可以往上调",
+    )
     args = parser.parse_args()
-    asyncio.run(main(args.apply))
+    asyncio.run(main(args.apply, args.concurrency))
