@@ -251,14 +251,14 @@ async def cluster_visually(
     remaining_pool = [v for v in pool if v not in unstable]
     if unstable:
         print(
-            f"    [第{round_no}轮] {len(unstable)}个视频自己首/中/尾互相对不上，"
+            f"    [{tag_prefix}/第{round_no}轮] {len(unstable)}个视频自己首/中/尾互相对不上，"
             f"判定visual_stable=False，整条排除出聚类"
         , flush=True)
 
     if anchor is None:
         if len(remaining_pool) >= 2:
             print(
-                f"    [第{round_no}轮] 排除掉不稳定的之后还剩{len(remaining_pool)}条，"
+                f"    [{tag_prefix}/第{round_no}轮] 排除掉不稳定的之后还剩{len(remaining_pool)}条，"
                 f"但找不到能自检通过的锚点(抽帧失败{extract_failed}个)，原样保留，需要人工看"
             , flush=True)
         return [], remaining_pool, unstable
@@ -277,7 +277,7 @@ async def cluster_visually(
         (matched if ok else unmatched).append(video)
 
     print(
-        f"    [第{round_no}轮] 锚点={anchor.sha256.hex()[:10]}，本组{len(matched)}条，"
+        f"    [{tag_prefix}/第{round_no}轮] 锚点={anchor.sha256.hex()[:10]}，本组{len(matched)}条，"
         f"剩余游离{len(unmatched)}条"
     , flush=True)
     groups = [Group(anchor=anchor, anchor_frames=anchor_frames, members=matched, round_no=round_no)]
@@ -343,16 +343,31 @@ async def main(apply: bool, concurrency: int) -> None:
             ).scalars().all()
         locations = sorted(locations, key=lambda loc: len(loc_members[loc.id]))
 
+        eligible = [(loc, loc_members[loc.id]) for loc in locations if len(loc_members[loc.id]) >= 2]
+        print(
+            f"开始并发聚类计算：{len(eligible)}个location共享并发度={concurrency}"
+            f"(不是每个location各自16个，是全部location一起抢这16个槽位，"
+            f"小location不会浪费并发能力)",
+            flush=True,
+        )
+
+        async def _compute_one(loc: Location, members: list[Video]):
+            groups, residual, unstable = await cluster_visually(members, str(frames_dir), loc.site, semaphore)
+            return loc, groups, residual, unstable
+
+        # 聚类计算阶段(抽帧+SIFT比对)完全不碰数据库——video.visual_stable
+        # 只是ORM对象的内存属性赋值，真正的DB写入(record_change/新建
+        # location/commit)全部挪到下面这个阶段之后、串行做，因为同一个
+        # AsyncSession不能被多个协程并发操作，并发只对不碰DB的计算部分
+        # 安全
+        compute_results = await asyncio.gather(*(_compute_one(loc, members) for loc, members in eligible))
+        print(f"\n并发计算全部完成({len(eligible)}个location)，开始串行写入...\n", flush=True)
+
         total_new_groups = 0
         total_moved = 0
         total_unstable = 0
-        for loc in locations:
-            members = loc_members[loc.id]
-            if len(members) < 2:
-                continue
-
-            print(f"[{loc.site}] {len(members)}个成员", flush=True)
-            groups, residual, unstable = await cluster_visually(members, str(frames_dir), loc.site, semaphore)
+        for loc, groups, residual, unstable in compute_results:
+            print(f"[{loc.site}]", flush=True)
             if residual:
                 print(f"    最终残留{len(residual)}条未能自动分组，原样留在{loc.site}，不动", flush=True)
             if unstable:
