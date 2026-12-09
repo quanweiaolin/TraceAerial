@@ -104,6 +104,13 @@ class Video(Base):
     # scanner.py run_scan里existing视频分支那段。GPS解析成功后这个值
     # 不再被读取，不需要清零。
     srt_retry_count: Mapped[int] = mapped_column(Integer, default=0)
+    # 2026-12-09加：跟is_stable同一类概念，不同维度——这条视频自己的首/
+    # 中/尾三帧互相SIFT+RANSAC比对对不对得上(见scripts/visual_filter_
+    # ads_locations.py)。对不上说明这条视频拍摄内容本身不连贯(比如中途
+    # 大幅转向/变焦)，不该被当成"代表一个单一地点"的可靠样本，不参与
+    # 视觉聚类——只有被当作候选锚点实际测过的视频才有值，大多数视频还
+    # 没测过是NULL(未知，不是True)
+    visual_stable: Mapped[bool | None] = mapped_column(Boolean)
     # 同一个storage_path上的视频被重新编码(比如瘦身转码)会产生新sha256；
     # 这个自引用字段指回被替代的旧sha256，旧记录靠deleted_at软删除下线，
     # 保留血缘方便追溯"这个位置的视频历史上有过哪些版本"。见scanner.py处理逻辑。

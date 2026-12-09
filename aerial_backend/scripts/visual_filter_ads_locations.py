@@ -17,9 +17,11 @@
 所以改成递归处理一个"待分组池"：
 1. 按视频时长从长到短排序，依次尝试候选锚点。
 2. 候选锚点的首/中/尾三帧先互相两两自检(同一套compare_frames+auto_accepted
-   阈值)——三帧互相对不上，说明这条视频自己都不稳(可能飞到一半掉头)，
-   不配当锚点，换下一个候选，但它不会被直接判死刑，还留在池子里，后面
-   照样有机会被别的锚点收进去。
+   阈值)——三帧互相对不上，判定`Video.visual_stable=False`，这条视频
+   自己拍摄内容就不连贯(可能中途大幅转向/变焦/飞去了别的地方)，跟
+   `is_stable=False`(GPS轨迹不稳)是同一类问题、不同维度，2026-12-09
+   跟人确认整条排除出聚类，不会再被拿去跟任何锚点比对，`location_id`
+   最后会设回空(main()里统一处理)。自检通过的则`visual_stable=True`。
 3. 自检通过的锚点，拿去跟池子里其余每条视频的首/中/尾三帧分别比(不是
    两两全比，O(n)不是O(n²))，3帧里任意1帧对不上就不算同组。
 4. 跟锚点同组的这批，如果这是第一轮，直接留在原location不动；第二轮
@@ -185,17 +187,19 @@ class Group:
 
 def cluster_visually(
     pool: list[Video], frames_dir: str, tag_prefix: str, round_no: int = 1
-) -> tuple[list[Group], list[Video]]:
+) -> tuple[list[Group], list[Video], list[Video]]:
     """对一个待分组池递归分组。返回(分出来的组列表, 最终没法自动处理的
-    残留视频列表)——残留视频原样保留在它们目前的location，不动。"""
+    残留视频列表, 因为自检不通过被整条排除出聚类的视频列表)——残留视频
+    原样保留在它们目前的location，不动；被排除的视频(visual_stable=False)
+    不参与任何分组，等main()把它们的location_id设回空。"""
     if len(pool) < 2:
-        return [], pool  # 不足2条没法谈"簇内一致性"，原样留着
+        return [], pool, []  # 不足2条没法谈"簇内一致性"，原样留着
 
     by_duration = sorted(pool, key=lambda v: v.duration_seconds or 0, reverse=True)
     anchor = None
     anchor_frames = None
     extract_failed = 0
-    self_check_failed = 0
+    unstable: list[Video] = []
     for candidate in by_duration:
         tag = f"{tag_prefix}_r{round_no}_cand{candidate.sha256.hex()[:10]}"
         candidate_frames = extract_three_frames(candidate.storage_path, frames_dir, tag)
@@ -203,32 +207,34 @@ def cluster_visually(
             extract_failed += 1
             continue
         if frames_self_consistent(candidate_frames):
+            candidate.visual_stable = True
             anchor, anchor_frames = candidate, candidate_frames
             break
-        self_check_failed += 1
+        # 2026-12-09跟人确认：这条视频自己首/中/尾互相都对不上，等同于
+        # is_stable=False的严重程度(只是维度换成画面内容而不是GPS轨迹)——
+        # 整条排除出聚类，不会再被拿去跟任何锚点比对，不留侥幸匹配上的
+        # 可能性
+        candidate.visual_stable = False
+        unstable.append(candidate)
 
-    if self_check_failed:
-        # 2026-12-09跟人讨论：一个视频自己首/中/尾互相对不上，类似
-        # is_stable=False(只不过那是GPS轨迹不稳，这是画面内容不稳)——
-        # 先只打印数量，不改变处理方式(这些视频目前还是留在池子里，
-        # 可能被选中的锚点碰巧比对上)，等看到这个数字在真实数据上有
-        # 多大，再决定要不要收紧成"直接排除出聚类，不参与任何分组"
+    remaining_pool = [v for v in pool if v not in unstable]
+    if unstable:
         print(
-            f"    [第{round_no}轮] {self_check_failed}个候选自己首/中/尾互相对不上"
-            f"(暂未排除，仍留在池子里参与匹配)"
+            f"    [第{round_no}轮] {len(unstable)}个视频自己首/中/尾互相对不上，"
+            f"判定visual_stable=False，整条排除出聚类"
         , flush=True)
 
     if anchor is None:
-        print(
-            f"    [第{round_no}轮] 池子里{len(pool)}条视频，找不到任何能自检通过的锚点"
-            f"(抽帧失败{extract_failed}个，自检不通过{self_check_failed}个)，"
-            f"原样保留，需要人工看"
-        , flush=True)
-        return [], pool
+        if len(remaining_pool) >= 2:
+            print(
+                f"    [第{round_no}轮] 排除掉不稳定的之后还剩{len(remaining_pool)}条，"
+                f"但找不到能自检通过的锚点(抽帧失败{extract_failed}个)，原样保留，需要人工看"
+            , flush=True)
+        return [], remaining_pool, unstable
 
     matched = [anchor]
     unmatched = []
-    for video in pool:
+    for video in remaining_pool:
         if video is anchor:
             continue
         tag = f"{tag_prefix}_r{round_no}_v{video.sha256.hex()[:10]}"
@@ -246,10 +252,12 @@ def cluster_visually(
     groups = [Group(anchor=anchor, anchor_frames=anchor_frames, members=matched, round_no=round_no)]
 
     if len(unmatched) >= 2 and round_no < _MAX_ROUNDS:
-        sub_groups, residual = cluster_visually(unmatched, frames_dir, tag_prefix, round_no + 1)
+        sub_groups, residual, sub_unstable = cluster_visually(
+            unmatched, frames_dir, tag_prefix, round_no + 1
+        )
         groups.extend(sub_groups)
-        return groups, residual
-    return groups, unmatched
+        return groups, residual, unstable + sub_unstable
+    return groups, unmatched, unstable
 
 
 def persist_representative_frames(site: str, anchor_frames: dict[str, str]) -> dict[str, str]:
@@ -304,15 +312,39 @@ async def main(apply: bool) -> None:
 
         total_new_groups = 0
         total_moved = 0
+        total_unstable = 0
         for loc in locations:
             members = loc_members[loc.id]
             if len(members) < 2:
                 continue
 
             print(f"[{loc.site}] {len(members)}个成员", flush=True)
-            groups, residual = cluster_visually(members, str(frames_dir), loc.site)
+            groups, residual, unstable = cluster_visually(members, str(frames_dir), loc.site)
             if residual:
                 print(f"    最终残留{len(residual)}条未能自动分组，原样留在{loc.site}，不动", flush=True)
+            if unstable:
+                total_unstable += len(unstable)
+                print(
+                    f"    共{len(unstable)}条判定visual_stable=False，"
+                    f"{'将' if apply else '会'}清空location_id", flush=True
+                )
+                if apply:
+                    for video in unstable:
+                        record_change(
+                            session,
+                            entity_type="video",
+                            entity_id=video.sha256.hex(),
+                            field_name="location_id",
+                            old_value=str(video.location_id),
+                            new_value=None,
+                            changed_by=None,
+                            reason=(
+                                "visual_filter_ads_locations.py: 首/中/尾三帧互相对不上"
+                                f"(visual_stable=False)，等同is_stable=False处理，排除出聚类；"
+                                f"抽帧留存于{frames_dir}"
+                            ),
+                        )
+                        video.location_id = None
 
             new_group_sites: list[str] = []
             letters = _next_letters()
@@ -371,9 +403,17 @@ async def main(apply: bool) -> None:
 
         if apply:
             await session.commit()
-            print(f"\n已写入数据库(--apply)：新建{total_new_groups}个location，挪动{total_moved}条视频", flush=True)
+            print(
+                f"\n已写入数据库(--apply)：新建{total_new_groups}个location，"
+                f"挪动{total_moved}条视频，{total_unstable}条判定visual_stable=False并清空location_id",
+                flush=True,
+            )
         else:
-            print(f"\n这是dry-run，会新建{total_new_groups}个location、挪动{total_moved}条视频，确认没问题后加 --apply 重新跑一遍", flush=True)
+            print(
+                f"\n这是dry-run，会新建{total_new_groups}个location、挪动{total_moved}条视频、"
+                f"{total_unstable}条判定visual_stable=False，确认没问题后加 --apply 重新跑一遍",
+                flush=True,
+            )
 
 
 if __name__ == "__main__":
