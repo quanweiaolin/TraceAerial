@@ -194,22 +194,35 @@ def cluster_visually(
     by_duration = sorted(pool, key=lambda v: v.duration_seconds or 0, reverse=True)
     anchor = None
     anchor_frames = None
-    disqualified_count = 0
+    extract_failed = 0
+    self_check_failed = 0
     for candidate in by_duration:
         tag = f"{tag_prefix}_r{round_no}_cand{candidate.sha256.hex()[:10]}"
         candidate_frames = extract_three_frames(candidate.storage_path, frames_dir, tag)
         if candidate_frames is None:
-            disqualified_count += 1
+            extract_failed += 1
             continue
         if frames_self_consistent(candidate_frames):
             anchor, anchor_frames = candidate, candidate_frames
             break
-        disqualified_count += 1
+        self_check_failed += 1
+
+    if self_check_failed:
+        # 2026-12-09跟人讨论：一个视频自己首/中/尾互相对不上，类似
+        # is_stable=False(只不过那是GPS轨迹不稳，这是画面内容不稳)——
+        # 先只打印数量，不改变处理方式(这些视频目前还是留在池子里，
+        # 可能被选中的锚点碰巧比对上)，等看到这个数字在真实数据上有
+        # 多大，再决定要不要收紧成"直接排除出聚类，不参与任何分组"
+        print(
+            f"    [第{round_no}轮] {self_check_failed}个候选自己首/中/尾互相对不上"
+            f"(暂未排除，仍留在池子里参与匹配)"
+        , flush=True)
 
     if anchor is None:
         print(
             f"    [第{round_no}轮] 池子里{len(pool)}条视频，找不到任何能自检通过的锚点"
-            f"(候选都抽帧失败或自己三帧对不上)，原样保留，需要人工看"
+            f"(抽帧失败{extract_failed}个，自检不通过{self_check_failed}个)，"
+            f"原样保留，需要人工看"
         , flush=True)
         return [], pool
 
