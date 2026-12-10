@@ -564,10 +564,12 @@ async def main(concurrency: int, scope: str, output_dir: str | None, location_id
             site_filter = true()
         if location_ids:
             # 2026-12-10加：小批量验证用——只处理指定的几个location_id，
-            # 不管scope，方便挑1-2个小的+1个中等大小的先跑通整条链路
-            # (算+apply+再次apply验证幂等)，不用在几十个甚至几千个
-            # location上等结果
-            site_filter = site_filter & Location.id.in_(location_ids)
+            # 完全不管--scope(覆盖掉，不是取交集——之前写成&，导致
+            # --location-ids传了非ADS的id、--scope又默认是ads，俩条件
+            # 交出空集，一个location都查不到，已经实测踩过这个坑)，方便
+            # 挑1-2个小的+1个中等大小的先跑通整条链路(算+apply+再次apply
+            # 验证幂等)，不用在几十个甚至几千个location上等结果
+            site_filter = Location.id.in_(location_ids)
             print(f"[--location-ids] 只处理指定的{len(location_ids)}个location: {location_ids}", flush=True)
         # 2026-12-10加：representative_frames已经有值的location跳过——
         # 有值说明这个location之前已经跑过这套视觉校验并且apply过，锚点已经
