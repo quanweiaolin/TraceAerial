@@ -10,10 +10,12 @@
 
 对每个location的JSON记录做的事：
 1. `groups`里`round_no==1`的那一组：site就是这个location自己的site(没有
-   新建)，只把锚点帧路径写进`Location.representative_frames`。
+   新建)，把锚点帧路径写进`Location.representative_frames`，这一组全部
+   成员(不只是锚点)标`Video.location_id_definite=True`。
 2. `round_no>1`的每一组：新建一个`Location`(site是JSON里已经算好的名字，
    比如`ADS_YL_13_1a`)，把`representative_frames`设好，这一组的视频
-   `location_id`改指过去，写一条`location_change_history`记录。
+   `location_id`改指过去，同样标`location_id_definite=True`，写一条
+   `location_change_history`记录。
 3. `unstable_sha256`列的视频：`location_id`清空，写一条`location_change_
    history`记录，理由是"visual_stable=False"。
 4. 一个location新建的子location数超过`FRAGMENT_ALERT_THRESHOLD`(跟慢
@@ -22,6 +24,20 @@
 
 `residual_sha256`(最终没法自动分组、原样留着的)不需要做任何事，JSON里
 存着只是给人看。
+
+2026-12-10加两条(跟人确认过的设计约束)：
+- 锚点帧不再直接用JSON里`anchor_frames`指向的那个临时抽帧目录
+  (`/tmp/visual_filter_ads_frames_xxx/`)——那个目录是慢脚本的工作目录，
+  不保证一直存在(重启/例行清理会被清空)。这里改成先把三帧拷贝到持久盘
+  `FRAMES_STORAGE_DIR`下，用拷贝后的路径写`representative_frames`，
+  "location_id一旦定案就不该再变"这个承诺才站得住——不然悬空引用了，
+  "锁定"的锚点其实没有真正留住。
+- 新加`Video.location_id_definite`字段(见add_video_location_id_definite_
+  column.sql)：这次apply确认进某个location的全部成员(不只是锚点，含
+  超时保守保留的那些)都标`True`，语义是"这条视频在这个location_id下的
+  归属已经视觉确认过、定案了，以后任何批量重跑/补漏扫描都不该再动它"。
+  游离/残留的视频不标(还没定案，可能还要再处理)；排除出聚类
+  (visual_stable=False)的也不标(已经没有location_id了，无所谓定不定)。
 
 用法：
     uv run python scripts/apply_visual_filter_results.py \
@@ -33,6 +49,7 @@
 import argparse
 import asyncio
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -45,6 +62,32 @@ from app.services.notifier import send_feishu_message  # noqa: E402
 
 PREFIX_LOCATION_CLUSTERING = "【地点聚类】"
 FRAGMENT_ALERT_THRESHOLD = 5  # 跟visual_filter_ads_locations.py同一个数字
+
+# 持久存representative_frames的地方——不能用/tmp(慢脚本的抽帧工作目录，
+# 重启/例行清理会被清空)，也不能用根分区(/，7T盘只剩79G，见2026-12-10
+# 生产端磁盘排查)。/mnt/Expansion2是本地盘(非NAS，不受网络链路影响)，
+# 15T可用，之前跟人确认过临时先用这里，等跟NAS管理同学对齐后再统一挪
+# 到NAS盘(到时候只改这一个常量)。
+FRAMES_STORAGE_DIR = Path("/mnt/Expansion2/location_representative_frames")
+
+
+def _persist_frames(anchor_frames: dict[str, str], site: str) -> dict[str, str] | None:
+    """把临时目录里的锚点三帧拷贝到持久盘，返回拷贝后的路径字典；
+    源文件已经不在了(比如隔了很久才--apply，/tmp被清过)就返回None，
+    调用方要能处理"这次没法持久化锚点帧"的情况，不能硬塞一个悬空路径
+    进数据库。"""
+    dest_dir = FRAMES_STORAGE_DIR / site
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    persisted = {}
+    for position, src_path in anchor_frames.items():
+        src = Path(src_path)
+        if not src.is_file():
+            print(f"    ⚠️ 锚点帧源文件已经不存在: {src_path}，没法持久化这一帧")
+            return None
+        dest = dest_dir / f"{position}{src.suffix}"
+        shutil.copy2(src, dest)
+        persisted[position] = str(dest)
+    return persisted
 
 
 async def main(results_file: str, apply: bool) -> None:
@@ -128,7 +171,13 @@ async def main(results_file: str, apply: bool) -> None:
                     if anchor_video is not None:
                         anchor_video.visual_stable = True
                     if apply:
-                        loc.representative_frames = group["anchor_frames"]
+                        persisted = _persist_frames(group["anchor_frames"], loc.site)
+                        if persisted is not None:
+                            loc.representative_frames = persisted
+                        for sha256_hex in group["member_sha256"]:
+                            video = await session.get(Video, bytes.fromhex(sha256_hex))
+                            if video is not None:
+                                video.location_id_definite = True
                     continue
 
                 new_site = group["site"]
@@ -137,10 +186,11 @@ async def main(results_file: str, apply: bool) -> None:
                 total_moved += len(group["member_sha256"])
                 print(f"[{loc.site}] -> 新建location {new_site}，{len(group['member_sha256'])}条")
                 if apply:
+                    persisted = _persist_frames(group["anchor_frames"], new_site)
                     new_location = Location(
                         city=loc_payload["city"], site=new_site,
                         threshold_meters=loc_payload["threshold_meters"],
-                        representative_frames=group["anchor_frames"],
+                        representative_frames=persisted,
                     )
                     session.add(new_location)
                     await session.flush()
@@ -165,6 +215,7 @@ async def main(results_file: str, apply: bool) -> None:
                             ),
                         )
                         video.location_id = new_location.id
+                        video.location_id_definite = True
                         if video.sha256 == anchor_sha256:
                             video.visual_stable = True
 

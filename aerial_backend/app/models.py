@@ -111,6 +111,14 @@ class Video(Base):
     # 视觉聚类——只有被当作候选锚点实际测过的视频才有值，大多数视频还
     # 没测过是NULL(未知，不是True)
     visual_stable: Mapped[bool | None] = mapped_column(Boolean)
+    # 2026-12-10加：这条视频在当前location_id下的归属是否已经被
+    # scripts/apply_visual_filter_results.py视觉确认、定案——True之后，
+    # 任何批量重跑(scripts/visual_filter_ads_locations.py)或者以后的
+    # 补漏扫描都不该再碰它(不重新判定、不挪走)，只有还没定案的(False，
+    # 默认值，包括还没走过这套视觉校验的老视频、和新进来还没检查的视频)
+    # 才会被当作"待处理"。残留(游离但没法分组)、排除出聚类
+    # (visual_stable=False)的视频也不会被标True，因为归属还没有定论。
+    location_id_definite: Mapped[bool] = mapped_column(Boolean, default=False)
     # 同一个storage_path上的视频被重新编码(比如瘦身转码)会产生新sha256；
     # 这个自引用字段指回被替代的旧sha256，旧记录靠deleted_at软删除下线，
     # 保留血缘方便追溯"这个位置的视频历史上有过哪些版本"。见scanner.py处理逻辑。
