@@ -71,6 +71,15 @@ False)存成一份JSON快照(`<frames_dir>/results.json`)，review这份结果�
 那个脚本只做DB写入，不碰ffmpeg/SIFT，秒级完成，想什么时候写、写几次都
 行，不用重新跑这个慢流程。
 
+2026-12-10再加一条约束(跟人确认)：`representative_frames`已经有值的
+location会被跳过，不会再处理——这代表这个location已经apply过、锚点
+已经定案，location_id不该再变(下游学生已经在用了，反复变动会导致大量
+返工)。这个脚本每次都从头重新挑锚点，如果不跳过已定案的，重跑一遍可能
+因为机器负载不同挑出不同的候选锚点，进而让本来稳定的结果发生变化——
+不是画面真的变了，纯粹是锚点选择本身不是完全确定性的。已经定案的
+location以后只应该通过任务3(增量入库视觉校验，拿缓存的锚点帧比对新
+视频，还没实现)去碰，这个批量脚本不再碰。
+
 用法：
     uv run python scripts/visual_filter_ads_locations.py [--concurrency 16] [--scope ads]
     # --concurrency控制同时抽帧/比对几条视频(2026-12-10加，默认16，
@@ -427,9 +436,19 @@ async def main(concurrency: int, scope: str) -> None:
             site_filter = ~Location.site.startswith("ADS_")
         else:  # "all"
             site_filter = true()
-        result = await session.execute(select(Location).where(site_filter))
+        # 2026-12-10加：representative_frames已经有值的location跳过——
+        # 有值说明这个location之前已经跑过这套视觉校验并且apply过，锚点已经
+        # 定案(跟人确认：location_id一旦定下来就不该再变，下游学生已经在用
+        # 了)。这个脚本每次都是从头重新挑锚点，不读这个缓存，如果不加这条
+        # 过滤，手滑重跑一遍会把已经定案的location重新拆一遍，锚点换了、
+        # 结果可能跟上次不一样——不是因为画面真的变了，纯粹是这次挑的锚点
+        # 跟上次不同。跳过它们，意味着"已经定案的，以后只能通过任务3那套
+        # 增量比对流程(拿缓存的锚点帧比对新视频)去碰，这个批量脚本不再碰"。
+        result = await session.execute(
+            select(Location).where(site_filter, Location.representative_frames.is_(None))
+        )
         locations = result.scalars().all()
-        print(f"待检查location数: {len(locations)}", flush=True)
+        print(f"待检查location数: {len(locations)}(已经定案、跳过不处理的不算在内)", flush=True)
 
         # 先把每个location的成员数都查出来，按从少到多处理——成员少的
         # location几秒钟就出结果，能尽早看到进度在动，不用干等着大location
