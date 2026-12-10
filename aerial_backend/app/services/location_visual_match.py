@@ -44,6 +44,16 @@ _NO_HOMOGRAPHY_RESULT = {
     "inlier_ratio": 0.0,
     "auto_accepted": False,
     "auto_reason": "无法估计有效对齐矩阵",
+    # 2026-12-10加：这个结果的所有触发路径(读图失败/关键点不够/好的匹配
+    # 对不够4对/RANSAC求不出单应矩阵)共同的含义是"根本没法完成比对"，
+    # 不是"比对完了、确认画面不一样"——两者在这之前共用同一个auto_
+    # accepted=False，调用方(visual_filter_ads_locations.py)没法区分，
+    # 导致一张纯水面/天空/黑屏(特征点天然就少，无人机航拍常见)的帧会被
+    # 当成"确认视觉不一致"去触发拆分location，这是跟SIFT比对超时同一类
+    # 问题，只是触发路径不同。调用方要把inconclusive=True当成跟timed_out
+    # 同等地位处理——不能当真的"不匹配"。只有真的算出了单应矩阵、内点数/
+    # 内点率不达标那个结果，才是"真的比对完、确认不像"，inconclusive=False。
+    "inconclusive": True,
 }
 
 
@@ -149,4 +159,7 @@ def compare_frames(frame_a_path: str, frame_b_path: str) -> dict:
         "inlier_ratio": inlier_ratio,
         "auto_accepted": auto_accepted,
         "auto_reason": "内点数与内点率均达标" if auto_accepted else "内点数或内点率未达标，需人工复核",
+        # 真的算出了单应矩阵，这是实打实比对完的结果(无论auto_accepted
+        # 是True还是False)，不是"没法比较"
+        "inconclusive": False,
     }

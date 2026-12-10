@@ -40,7 +40,7 @@
 该怎么变，跟"大头要稳定"的要求直接冲突。所以第3步的三态结果现在这样
 处理：ok_true和inconclusive都留在锚点这一组(第一轮=大头不动，不管
 是真的匹配还是没法确认)；只有ok_false才会被送进游离池、参与递归拆分。
-被保留下来的inconclusive视频会单独计数打印、存进`results.json`每组的
+被保留下来的inconclusive视频会单独计数打印、存进`results.jsonl`每组的
 `inconclusive_sha256`里，方便事后人工抽查"这些到底是真的一样还是侦察
 不到的巧合"，但自动流程不会因为它们而去动已有的location_id。
 
@@ -64,12 +64,20 @@ location，数据量小得多，3161条vs ADS的22507条，适合先验证整套
 `--scope all`两边都处理。
 
 2026-12-10改：这个脚本现在**只算不写库**——production机子负载极不稳定，
-算一遍可能要好几个小时，不该每次"要不要入库"都重新跑一遍。算完把结果
-(每个location分出了哪几组、每组锚点是谁、哪些视频被判定visual_stable=
-False)存成一份JSON快照(`<frames_dir>/results.json`)，review这份结果没
-问题之后，用`scripts/apply_visual_filter_results.py`读这份JSON去写库——
-那个脚本只做DB写入，不碰ffmpeg/SIFT，秒级完成，想什么时候写、写几次都
-行，不用重新跑这个慢流程。
+算一遍可能要好几个小时，不该每次"要不要入库"都重新跑一遍。算完一个
+location就立刻把结果(这个location分出了哪几组、每组锚点是谁、哪些视频
+被判定visual_stable=False)追加写一行进`<frames_dir>/results.jsonl`(不是
+等全部location都算完才一次性写，见下面"断点续跑"那条)，review这份结果
+没问题之后，用`scripts/apply_visual_filter_results.py`读这份JSONL去
+写库——那个脚本只做DB写入，不碰ffmpeg/SIFT，秒级完成，想什么时候写、
+写几次都行，不用重新跑这个慢流程。
+
+2026-12-10再改：支持断点续跑——这批数据大小分布极不均匀(有的location
+2条，有的635条)，一次完整跑下来可能要很多小时，中途进程被杀/机器重启
+不该前功尽弃。`results.jsonl`一行一个location、算完立刻追加写，重跑时
+传`--output-dir <之前打印出来的frames_dir>`，会跳过已经完整写过的
+location(要求整行能被完整parse成JSON，写了一半的不算，对应location
+会重新算)，只处理还没算过的。
 
 2026-12-10再加一条约束(跟人确认)：`representative_frames`已经有值的
 location会被跳过，不会再处理——这代表这个location已经apply过、锚点
@@ -89,6 +97,7 @@ location以后只应该通过任务3(增量入库视觉校验，拿缓存的锚�
 import argparse
 import asyncio
 import json
+import os
 import string
 import subprocess
 import sys
@@ -105,7 +114,20 @@ from sqlalchemy import select, true  # noqa: E402
 from app.db import SessionContext  # noqa: E402
 from app.models import Location, Video  # noqa: E402
 from app.services.location_visual_match import compare_frames  # noqa: E402
+from app.services.notifier import send_feishu_message  # noqa: E402
 from app.services.video_metadata import probe_video  # noqa: E402
+
+# 2026-12-10加：results.jsonl/meta.json不再写/tmp——/tmp重启会被清空，
+# 断点续跑的意义就没了。改成放仓库自己的工作目录(tmp/是repo .gitignore
+# 里已经忽略的路径，不会被commit)，不放/mnt/Expansion2——跟人确认过：
+# NAS盘是做持久化的，不是用来存这种会被不断创建/删除的小碎文件的，而且
+# 本地SSD更快；也不放系统/tmp(/dev/nvme0n1p2根分区只剩50多G，这个工作区
+# 跟根分区是同一块盘，所以"不大"这件事要靠下面的清理逻辑保证，不是因为
+# 换了个目录就自动成立)。候选锚点/被比对成员的帧用完即删(见下面
+# _cleanup_frames)，只留最后选中的锚点帧活到写进results.jsonl那一刻，
+# 真正长期保留、被数据库引用的锚点帧由apply_visual_filter_results.py
+# 拷贝到另一个专门的持久目录(FRAMES_STORAGE_DIR，在/mnt/Expansion2上)。
+_DEFAULT_SCRATCH_BASE = Path(__file__).resolve().parent.parent.parent / "tmp" / "visual_filter_scratch"
 
 _FRAME_POSITIONS = ("first", "middle", "last")
 _MAX_ROUNDS = 20  # 防御性上限，正常情况不会跑到这么多轮
@@ -181,6 +203,22 @@ def extract_three_frames(video_path: str, frames_dir: str, tag: str) -> dict[str
     return frames if len(frames) == 3 else None
 
 
+def _cleanup_frames(frames: dict[str, str] | None) -> None:
+    """2026-12-10加：跟人确认过，候选锚点(没选上的)和被比对的成员视频，
+    它们的帧用完就删，不长期留着——只有最终选中的锚点帧要活到写进
+    results.jsonl那一刻(后面apply_visual_filter_results.py会把它拷到
+    持久盘)。这个工作目录现在挪到跟代码同一块盘(根分区只剩50多G)，
+    "不大"这件事得靠主动清理保证，不能指望跑完几万条视频的帧全堆着
+    没事。删不掉(文件已经不在/权限问题)不算错误，忽略。"""
+    if not frames:
+        return
+    for path in frames.values():
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 _COMPARE_TIMEOUT_SECONDS = 180.0  # 单次SIFT+RANSAC比对的超时——2026-12-10
 # 生产环境实测发现：ffmpeg抽帧本身有超时保护，但compare_frames这个纯CPU
 # 调用完全没有，某一对图片一旦触发SIFT的病态情况(卡死不返回)，这个
@@ -221,6 +259,7 @@ async def _compare_frames_with_timeout(path_a: str, path_b: str) -> dict:
             "matched": False, "inliers": 0, "inlier_ratio": 0.0, "auto_accepted": False,
             "auto_reason": f"SIFT比对超过{_COMPARE_TIMEOUT_SECONDS:.0f}秒未完成(机器负载过高，不代表真的不匹配)",
             "timed_out": True,
+            "inconclusive": True,  # 跟location_visual_match.py里"没法比较"那类结果统一口径
         }
 
 
@@ -234,11 +273,13 @@ _RESULT_INCONCLUSIVE = "inconclusive"
 
 async def frames_self_consistent(frames: dict[str, str]) -> str:
     """锚点自检：首/中/尾三帧互相两两比。返回三态：ok_true(全部一致)、
-    ok_false(确认了至少一对不一致，不是超时)、inconclusive(至少一次
-    比对超时，没法下结论，不能当成ok_false处理)。"""
+    ok_false(确认了至少一对不一致，不是超时/没法比较)、inconclusive
+    (超时，或者SIFT根本没法完成比对——比如纯水面/天空/黑屏这种特征点
+    天然就少的画面，2026-12-10修复：这类情况之前跟"真的确认不一致"用
+    同一个auto_accepted=False，混为一谈，是跟超时那次事故同一类问题)。"""
     for pos_a, pos_b in combinations(_FRAME_POSITIONS, 2):
         verdict = await _compare_frames_with_timeout(frames[pos_a], frames[pos_b])
-        if verdict.get("timed_out"):
+        if verdict.get("timed_out") or verdict.get("inconclusive"):
             return _RESULT_INCONCLUSIVE
         if not verdict["auto_accepted"]:
             return _RESULT_OK_FALSE
@@ -251,6 +292,8 @@ async def matches_anchor(anchor_frames: dict[str, str], video_frames: dict[str, 
         verdict = await _compare_frames_with_timeout(anchor_frames[position], video_frames[position])
         if verdict.get("timed_out"):
             return _RESULT_INCONCLUSIVE, f"{position}帧比对超时"
+        if verdict.get("inconclusive"):
+            return _RESULT_INCONCLUSIVE, f"{position}帧没法完成比对(特征点不够，不代表真的不一致)"
         if not verdict["auto_accepted"]:
             return _RESULT_OK_FALSE, f"{position}帧不匹配: {verdict['auto_reason']}"
     return _RESULT_OK_TRUE, ""
@@ -284,6 +327,9 @@ async def _extract_and_match(
         if video_frames is None:
             return video, _RESULT_INCONCLUSIVE
         result, _reason = await matches_anchor(anchor_frames, video_frames)
+        # 比对结果已经算出来了，这条视频(不是锚点)的帧不用再留——锚点的帧
+        # 是另外单独传进来的anchor_frames，不受这里影响
+        _cleanup_frames(video_frames)
         return video, result
 
 
@@ -293,11 +339,16 @@ async def cluster_visually(
     tag_prefix: str,
     semaphore: asyncio.Semaphore,
     round_no: int = 1,
-) -> tuple[list[Group], list[Video], list[Video]]:
+) -> tuple[list[Group], list[Video], list[Video], list[tuple[Video, str]]]:
     """对一个待分组池递归分组。返回(分出来的组列表, 最终没法自动处理的
-    残留视频列表, 因为自检不通过被整条排除出聚类的视频列表)——残留视频
-    原样保留在它们目前的location，不动；被排除的视频(visual_stable=False)
-    不参与任何分组，等main()把它们的location_id设回空。
+    残留视频列表, 因为自检不通过被整条排除出聚类的视频列表, 超时/抽帧
+    失败没法确认的视频名单及原因)——残留视频原样保留在它们目前的
+    location，不动；被排除的视频(visual_stable=False)不参与任何分组，
+    等main()把它们的location_id设回空；第4项(inconclusive_log)给上层
+    汇总发飞书提醒用(2026-12-10加，见模块docstring"残留处理"那段)——
+    跟人确认过：这批(backfill一次性清洗)不额外重试，单次超时/抽帧失败
+    就记一条，attempts更密集的重试策略(x2递增)留给以后任务3(增量入库
+    视觉校验)做，不在这个脚本里加。
 
     找锚点那一步(自检、按候选顺序试)保持串行——通常1-2个候选就够，
     串行开销很小；真正的大头是"剩余成员分别跟锚点比"这一步(大location
@@ -305,7 +356,7 @@ async def cluster_visually(
     production机子上单线程跑太慢(NAS+另一个无关的ffmpeg任务抢资源)
     改的。"""
     if len(pool) < 2:
-        return [], pool, []  # 不足2条没法谈"簇内一致性"，原样留着
+        return [], pool, [], []  # 不足2条没法谈"簇内一致性"，原样留着
 
     by_duration = sorted(pool, key=lambda v: v.duration_seconds or 0, reverse=True)
     anchor = None
@@ -313,6 +364,7 @@ async def cluster_visually(
     extract_failed = 0
     inconclusive_candidates = 0
     unstable: list[Video] = []
+    inconclusive_log: list[tuple[Video, str]] = []
     for candidate in by_duration:
         tag = f"{tag_prefix}_r{round_no}_cand{candidate.sha256.hex()[:10]}"
         async with semaphore:
@@ -329,6 +381,7 @@ async def cluster_visually(
                 consistency = None
         if candidate_frames is None:
             extract_failed += 1
+            inconclusive_log.append((candidate, "候选锚点抽帧失败"))
             continue
         if consistency == _RESULT_OK_TRUE:
             candidate.visual_stable = True
@@ -339,6 +392,8 @@ async def cluster_visually(
             # 比对出结果的情况下就判visual_stable=False——换下一个候选
             # 试，这条视频留在池子里，不排除、也不判定
             inconclusive_candidates += 1
+            inconclusive_log.append((candidate, "候选锚点自检没法确认(超时或特征点不够)"))
+            _cleanup_frames(candidate_frames)  # 没选上，帧不用留
             continue
         # 这里是consistency == _RESULT_OK_FALSE：真的比对出了"三帧互相
         # 对不上"，不是超时——2026-12-09跟人确认，等同于is_stable=False
@@ -346,6 +401,7 @@ async def cluster_visually(
         # 不会再被拿去跟任何锚点比对，不留侥幸匹配上的可能性
         candidate.visual_stable = False
         unstable.append(candidate)
+        _cleanup_frames(candidate_frames)  # 没选上，帧不用留
 
     remaining_pool = [v for v in pool if v not in unstable]
     if unstable:
@@ -366,7 +422,7 @@ async def cluster_visually(
                 f"但找不到能自检通过的锚点(抽帧失败{extract_failed}个，自检超时{inconclusive_candidates}个)，"
                 f"原样保留，需要人工看"
             , flush=True)
-        return [], remaining_pool, unstable
+        return [], remaining_pool, unstable, inconclusive_log
 
     to_match = [v for v in remaining_pool if v is not anchor]
     results = await asyncio.gather(*(
@@ -386,6 +442,7 @@ async def cluster_visually(
             matched.append(video)
             if result == _RESULT_INCONCLUSIVE:
                 inconclusive_members.append(video)
+                inconclusive_log.append((video, "跟锚点比对没法确认(超时/抽帧失败/特征点不够)"))
 
     print(
         f"    [{tag_prefix}/第{round_no}轮] 锚点={anchor.sha256.hex()[:10]}，本组{len(matched)}条"
@@ -398,12 +455,12 @@ async def cluster_visually(
     )]
 
     if len(unmatched) >= 2 and round_no < _MAX_ROUNDS:
-        sub_groups, residual, sub_unstable = await cluster_visually(
+        sub_groups, residual, sub_unstable, sub_inconclusive_log = await cluster_visually(
             unmatched, frames_dir, tag_prefix, semaphore, round_no + 1
         )
         groups.extend(sub_groups)
-        return groups, residual, unstable + sub_unstable
-    return groups, unmatched, unstable
+        return groups, residual, unstable + sub_unstable, inconclusive_log + sub_inconclusive_log
+    return groups, unmatched, unstable, inconclusive_log
 
 
 def _next_letters():
@@ -417,12 +474,81 @@ def _next_letters():
         yield letters
 
 
-async def main(concurrency: int, scope: str) -> None:
-    frames_dir = Path(f"/tmp/visual_filter_ads_frames_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}")
-    frames_dir.mkdir(parents=True, exist_ok=True)
-    print(f"抽出来的帧留存在: {frames_dir}（不会自动清理，方便事后人工核对）", flush=True)
+async def main(concurrency: int, scope: str, output_dir: str | None, location_ids: list[int] | None = None) -> None:
+    # 2026-12-10改：原来是算完全部location才一次性写一份results.json——
+    # 这批数据大小分布极不均匀(有的location 2条，有的635条)，跑了好几个
+    # 小时还没到大location，万一进程被杀/机器重启，之前算的全部白费。
+    # 改成每算完一个location就立刻追加写一行(results.jsonl，一行一个
+    # location)，重启时能跳过已经完整写过的，不用从头来——"完整写过"
+    # 严格要求这一行能被完整parse成JSON，写了一半(比如正好被kill -9
+    # 打断)的行不算数，对应location视为没跑完，下次会重新处理
+    if output_dir:
+        frames_dir = Path(output_dir)
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        print(f"续跑，复用目录: {frames_dir}", flush=True)
+    else:
+        frames_dir = _DEFAULT_SCRATCH_BASE / f"visual_filter_ads_frames_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}"
+        frames_dir.mkdir(parents=True, exist_ok=True)
+    print(
+        f"工作目录: {frames_dir}"
+        f"（候选/成员帧用完即删，只有每个location最终选中的锚点帧会留到这里，"
+        f"等apply_visual_filter_results.py拷到持久盘）"
+    , flush=True)
     print(f"并发度={concurrency}，scope={scope}", flush=True)
     semaphore = asyncio.Semaphore(concurrency)
+
+    results_path = frames_dir / "results.jsonl"
+    meta_path = frames_dir / "meta.json"
+    if not meta_path.exists():
+        meta_path.write_text(json.dumps(
+            {"scope": scope, "started_at": datetime.now(timezone.utc).isoformat()}, ensure_ascii=False
+        ))
+
+    done_location_ids: set[int] = set()
+    if results_path.exists():
+        with open(results_path) as f:
+            for line_no, line in enumerate(f, start=1):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    print(
+                        f"    [续跑] {results_path}第{line_no}行写了一半(没法parse)，"
+                        f"忽略，对应location会重新算"
+                    , flush=True)
+                    continue
+                done_location_ids.add(entry["original_location_id"])
+        if done_location_ids:
+            print(f"[续跑] 已经完整写过的location数: {len(done_location_ids)}，跳过不重算", flush=True)
+
+        # 2026-12-10加：如果文件最后没有以换行结尾(上次正好在写一半的时候
+        # 被kill -9打断，没写完整行也没写trailing \n)，这次续跑如果直接
+        # 往后追加，新的一行会跟那半行粘在一起，变成两条都解析不了的垃圾——
+        # 不仅丢了这次要写的新记录，连上一条真正完整的记录也可能因为粘连
+        # 被拖累(如果上一条紧挨着这半行、中间也没有\n分隔)。这里主动把
+        # 文件截断到最后一个完整换行处，垃圾尾巴直接丢弃，保证后面每次
+        # 追加都是从一个干净的行边界开始
+        raw = results_path.read_bytes()
+        if raw and not raw.endswith(b"\n"):
+            last_newline = raw.rfind(b"\n")
+            truncate_to = last_newline + 1 if last_newline != -1 else 0
+            with open(results_path, "r+b") as f:
+                f.truncate(truncate_to)
+            print(
+                f"    [续跑] {results_path}最后一行没有换行结尾(大概率是上次被中断)，"
+                f"已截断到上一个完整行边界，避免跟接下来要追加的新行粘连"
+            , flush=True)
+
+    write_lock = asyncio.Lock()
+
+    async def _write_entry(payload: dict) -> None:
+        async with write_lock:
+            with open(results_path, "a") as f:
+                f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
 
     async with SessionContext() as session:
         # 2026-12-10加scope参数：脚本名字虽然叫ads_locations，但同一套
@@ -436,6 +562,13 @@ async def main(concurrency: int, scope: str) -> None:
             site_filter = ~Location.site.startswith("ADS_")
         else:  # "all"
             site_filter = true()
+        if location_ids:
+            # 2026-12-10加：小批量验证用——只处理指定的几个location_id，
+            # 不管scope，方便挑1-2个小的+1个中等大小的先跑通整条链路
+            # (算+apply+再次apply验证幂等)，不用在几十个甚至几千个
+            # location上等结果
+            site_filter = site_filter & Location.id.in_(location_ids)
+            print(f"[--location-ids] 只处理指定的{len(location_ids)}个location: {location_ids}", flush=True)
         # 2026-12-10加：representative_frames已经有值的location跳过——
         # 有值说明这个location之前已经跑过这套视觉校验并且apply过，锚点已经
         # 定案(跟人确认：location_id一旦定下来就不该再变，下游学生已经在用
@@ -447,8 +580,12 @@ async def main(concurrency: int, scope: str) -> None:
         result = await session.execute(
             select(Location).where(site_filter, Location.representative_frames.is_(None))
         )
-        locations = result.scalars().all()
-        print(f"待检查location数: {len(locations)}(已经定案、跳过不处理的不算在内)", flush=True)
+        locations = [loc for loc in result.scalars().all() if loc.id not in done_location_ids]
+        print(
+            f"待检查location数: {len(locations)}"
+            f"(已经定案、跳过不处理的和续跑已完整算过的都不算在内)",
+            flush=True,
+        )
 
         # 先把每个location的成员数都查出来，按从少到多处理——成员少的
         # location几秒钟就出结果，能尽早看到进度在动，不用干等着大location
@@ -456,7 +593,15 @@ async def main(concurrency: int, scope: str) -> None:
         loc_members: dict[int, list[Video]] = {}
         for loc in locations:
             loc_members[loc.id] = (
-                await session.execute(select(Video).where(Video.location_id == loc.id))
+                await session.execute(
+                    # deleted_at过滤2026-12-10补：之前漏了，姐妹脚本
+                    # (backfill_address_clustering.py/backfill_ads_legacy_
+                    # locations.py)选同location视频时都带这个条件——软删除
+                    # (重新编码/瘦身替换)的旧记录共用同一个storage_path，
+                    # 混进来可能被当成候选锚点，甚至让representative_
+                    # video_sha256指向一条已经下线的记录
+                    select(Video).where(Video.location_id == loc.id, Video.deleted_at.is_(None))
+                )
             ).scalars().all()
         locations = sorted(locations, key=lambda loc: len(loc_members[loc.id]))
 
@@ -467,95 +612,109 @@ async def main(concurrency: int, scope: str) -> None:
             f"小location不会浪费并发能力)",
             flush=True,
         )
+    # 2026-12-10加：session在这里就主动关掉(async with块结束)，不要带着它
+    # 一路开到几个小时后计算全部结束——2026-12-10当天实际发生过一次事故：
+    # 这个session除了上面几条查询之外全程什么都不干，但底层事务一直没
+    # commit/关闭，变成"idle in transaction"一直占着videos/locations表的
+    # 锁，把人工手动执行的ALTER TABLE、甚至生产端scanner.py自己定时任务的
+    # INSERT都卡住了(靠pg_terminate_backend才解开)。下面的计算阶段(抽帧+
+    # SIFT比对)完全不碰数据库——video.visual_stable只是ORM对象的内存属性
+    # 赋值，不会被commit(这个脚本从不调用commit)，真正的DB写入(record_
+    # change/新建location/commit)交给apply_visual_filter_results.py去做，
+    # 所以提前把session关掉完全安全，没有任何逻辑依赖它还开着。
 
-        async def _compute_one(loc: Location, members: list[Video]):
-            groups, residual, unstable = await cluster_visually(members, str(frames_dir), loc.site, semaphore)
-            return loc, groups, residual, unstable
+    async def _compute_one(loc: Location, members: list[Video]) -> tuple[int, int, int]:
+        # 2026-12-10加：整个函数体包一层try/except——之前是asyncio.gather
+        # 不带return_exceptions，任何一个location算的时候抛异常(比如SIFT
+        # 在内存紧张时真的抛cv2.error)，会直接把整个gather、也就是整个
+        # 计算进程拖垮，白白损失其它还在算/已经算完但还没来得及写行的
+        # location。现在一个location算炸了只打印错误、不写这一行(等同于
+        # "没算完"，下次续跑会重新处理这一个)，不连累其它location。
+        try:
+            groups, residual, unstable, inconclusive_log = await cluster_visually(
+                members, str(frames_dir), loc.site, semaphore
+            )
+        except Exception as exc:
+            print(f"[{loc.site}] ⚠️ 计算过程抛异常，这个location这次跳过(下次续跑会重新处理): {exc!r}", flush=True)
+            return 0, 0, 0
 
-        # 聚类计算阶段(抽帧+SIFT比对)完全不碰数据库——video.visual_stable
-        # 只是ORM对象的内存属性赋值，真正的DB写入(record_change/新建
-        # location/commit)全部挪到下面这个阶段之后、串行做，因为同一个
-        # AsyncSession不能被多个协程并发操作，并发只对不碰DB的计算部分
-        # 安全
-        compute_results = await asyncio.gather(*(_compute_one(loc, members) for loc, members in eligible))
-        print(f"\n并发计算全部完成({len(eligible)}个location)，开始串行写入...\n", flush=True)
+        print(f"[{loc.site}]", flush=True)
+        if residual:
+            print(f"    最终残留{len(residual)}条未能自动分组，原样留在{loc.site}，不动", flush=True)
+        if unstable:
+            print(f"    共{len(unstable)}条判定visual_stable=False，会清空location_id", flush=True)
 
-        # 2026-12-10改：这个脚本只负责算(抽帧+SIFT比对，production机子上
-        # 这部分慢且不可控)，不再自己写库——算完把结果存成一份JSON快照，
-        # 写库这件事交给scripts/apply_visual_filter_results.py这个单独
-        # 的小脚本去做(秒级完成，不碰ffmpeg/SIFT)。这样review结果觉得
-        # 可以了，直接拿这份JSON去入库，不用因为"要入库"就重新跑一遍这个
-        # 慢流程——机器负载这么不稳定，重新跑一遍不但浪费时间，结果还
-        # 可能因为超时触发点不一样而跟上次不完全相同
-        total_new_groups = 0
-        total_moved = 0
-        total_unstable = 0
-        locations_payload = []
-        for loc, groups, residual, unstable in compute_results:
-            print(f"[{loc.site}]", flush=True)
-            if residual:
-                print(f"    最终残留{len(residual)}条未能自动分组，原样留在{loc.site}，不动", flush=True)
-            if unstable:
-                total_unstable += len(unstable)
-                print(f"    共{len(unstable)}条判定visual_stable=False，会清空location_id", flush=True)
-
-            new_group_sites: list[str] = []
-            groups_payload = []
-            letters = _next_letters()
-            for group in groups:
-                new_site = loc.site if group.round_no == 1 else f"{loc.site}{next(letters)}"
-                if group.round_no > 1:
-                    new_group_sites.append(new_site)
-                    total_new_groups += 1
-                    total_moved += len(group.members)
-                    print(
-                        f"    -> 新建location {new_site}，{len(group.members)}条"
-                        f"(锚点{group.anchor.sha256.hex()[:10]})"
-                    , flush=True)
-                groups_payload.append({
-                    "round_no": group.round_no,
-                    "site": new_site,  # round_no=1时就是原location自己的site，不新建
-                    "anchor_sha256": group.anchor.sha256.hex(),
-                    "anchor_frames": group.anchor_frames,
-                    "member_sha256": [v.sha256.hex() for v in group.members],
-                    # member_sha256的子集，没法确认(超时/抽帧失败)、保守留在本组，
-                    # 不是真的验证过匹配——人工抽查用，apply脚本不需要特殊处理
-                    "inconclusive_sha256": [v.sha256.hex() for v in group.inconclusive_members],
-                })
-
-            if len(new_group_sites) > FRAGMENT_ALERT_THRESHOLD:
+        new_group_sites: list[str] = []
+        groups_payload = []
+        letters = _next_letters()
+        new_groups_count = 0
+        moved_count = 0
+        for group in groups:
+            new_site = loc.site if group.round_no == 1 else f"{loc.site}{next(letters)}"
+            if group.round_no > 1:
+                new_group_sites.append(new_site)
+                new_groups_count += 1
+                moved_count += len(group.members)
                 print(
-                    f"    ⚠️ {loc.site} 下视觉拆分出{len(new_group_sites)}个子地点，"
-                    f"超过{FRAGMENT_ALERT_THRESHOLD}个，建议人工核实：{', '.join(new_group_sites)}"
+                    f"    -> 新建location {new_site}，{len(group.members)}条"
+                    f"(锚点{group.anchor.sha256.hex()[:10]})"
                 , flush=True)
-
-            locations_payload.append({
-                "original_location_id": loc.id,
-                "original_site": loc.site,
-                "city": loc.city,
-                "threshold_meters": loc.threshold_meters,
-                "groups": groups_payload,
-                "residual_sha256": [v.sha256.hex() for v in residual],
-                "unstable_sha256": [v.sha256.hex() for v in unstable],
+            groups_payload.append({
+                "round_no": group.round_no,
+                "site": new_site,  # round_no=1时就是原location自己的site，不新建
+                "anchor_sha256": group.anchor.sha256.hex(),
+                "anchor_frames": group.anchor_frames,
+                "member_sha256": [v.sha256.hex() for v in group.members],
+                # member_sha256的子集，没法确认(超时/抽帧失败)、保守留在本组，
+                # 不是真的验证过匹配——人工抽查用，apply脚本不需要特殊处理
+                "inconclusive_sha256": [v.sha256.hex() for v in group.inconclusive_members],
             })
 
-        results_path = frames_dir / "results.json"
-        results_path.write_text(json.dumps({
-            "scope": scope,
-            "generated_at": datetime.now(timezone.utc).isoformat(),
-            "frames_dir": str(frames_dir),
-            "locations": locations_payload,
-        }, ensure_ascii=False, indent=2))
+        if len(new_group_sites) > FRAGMENT_ALERT_THRESHOLD:
+            print(
+                f"    ⚠️ {loc.site} 下视觉拆分出{len(new_group_sites)}个子地点，"
+                f"超过{FRAGMENT_ALERT_THRESHOLD}个，建议人工核实：{', '.join(new_group_sites)}"
+            , flush=True)
 
-        print(
-            f"\n计算完成：会新建{total_new_groups}个location、挪动{total_moved}条视频、"
-            f"{total_unstable}条判定visual_stable=False。\n"
-            f"结果已存到: {results_path}\n"
-            f"确认结果没问题后，跑:\n"
-            f"    uv run python scripts/apply_visual_filter_results.py --results-file {results_path} --apply\n"
-            f"不用重新跑这个慢脚本。",
-            flush=True,
-        )
+        # 2026-12-10加：这个location里凡是超时/抽帧失败没法确认的视频，
+        # 汇总一条飞书提醒(不是每条都单独发一条，避免刷屏)——跟人确认过：
+        # 这批(一次性backfill)不做x2递增重试，单次失败就记一条，重试策略
+        # 留给以后任务3做；但"有没法确认的"这件事本身不该被悄悄吞掉，
+        # 至少要让人知道哪些视频需要人工看一眼
+        if inconclusive_log:
+            detail = "、".join(f"{v.sha256.hex()[:10]}({reason})" for v, reason in inconclusive_log)
+            await send_feishu_message(
+                f"{PREFIX_LOCATION_CLUSTERING} {loc.site} 下{len(inconclusive_log)}条视频"
+                f"SIFT比对/抽帧没法确认(超时或NAS抖动，不代表真的不一致)，建议人工看一眼："
+                f"{detail}"
+            )
+
+        await _write_entry({
+            "original_location_id": loc.id,
+            "original_site": loc.site,
+            "city": loc.city,
+            "threshold_meters": loc.threshold_meters,
+            "groups": groups_payload,
+            "residual_sha256": [v.sha256.hex() for v in residual],
+            "unstable_sha256": [v.sha256.hex() for v in unstable],
+        })
+        return new_groups_count, moved_count, len(unstable)
+
+    per_location_totals = await asyncio.gather(*(_compute_one(loc, members) for loc, members in eligible))
+
+    total_new_groups = sum(t[0] for t in per_location_totals)
+    total_moved = sum(t[1] for t in per_location_totals)
+    total_unstable = sum(t[2] for t in per_location_totals)
+    print(
+        f"\n这一轮新算完成({len(eligible)}个location)：新建{total_new_groups}个location、"
+        f"挪动{total_moved}条视频、{total_unstable}条判定visual_stable=False"
+        f"(只统计这一轮新算的，不含续跑时已经算过、跳过的那些)。\n"
+        f"全部结果(含续跑前已经算好的)在: {results_path}\n"
+        f"确认结果没问题后，跑:\n"
+        f"    uv run python scripts/apply_visual_filter_results.py --results-dir {frames_dir} --apply\n"
+        f"不用重新跑这个慢脚本。",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":
@@ -570,5 +729,17 @@ if __name__ == "__main__":
         help="处理哪些location——ads(默认，site以ADS_开头，老数据清洗)、"
              "non-ads(新数据，走session_naming.py规范命名的)、all(两边都要)",
     )
+    parser.add_argument(
+        "--output-dir", default=None,
+        help="续跑用：传入之前某次运行打印出来的frames_dir路径，会跳过"
+             "那个目录下results.jsonl里已经完整写过的location，只算剩下"
+             "的。不传就跟以前一样，新建一个按时间戳命名的目录从头跑。",
+    )
+    parser.add_argument(
+        "--location-ids", default=None,
+        help="小批量验证用：逗号分隔的location_id列表，只处理这几个，"
+             "忽略--scope。比如--location-ids 17,47,46",
+    )
     args = parser.parse_args()
-    asyncio.run(main(args.concurrency, args.scope))
+    location_ids = [int(x) for x in args.location_ids.split(",")] if args.location_ids else None
+    asyncio.run(main(args.concurrency, args.scope, args.output_dir, location_ids))
