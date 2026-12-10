@@ -51,7 +51,10 @@ site命名：第二轮起新建的每一组，site=`{原site}{字母}`(比如原
 阈值内点数≥12、内点率≥0.35，跟extern/AD_pipeline_1的match_policy.
 with_auto_acceptance一致，2026-12-09确认过两边口径对得上，不用改)。
 
-只处理`backfill_ads_legacy_locations.py`这批的产出(site以`ADS_`开头)。
+默认只处理`backfill_ads_legacy_locations.py`这批的产出(site以`ADS_`开头)；
+`--scope non-ads`可以切到"新数据"(走`session_naming.py`规范命名的
+location，数据量小得多，3161条vs ADS的22507条，适合先验证整套逻辑)，
+`--scope all`两边都处理。
 
 用法：
     uv run python scripts/visual_filter_ads_locations.py [--concurrency 16]
@@ -76,7 +79,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from itertools import combinations  # noqa: E402
 
-from sqlalchemy import select  # noqa: E402
+from sqlalchemy import select, true  # noqa: E402
 
 from app.db import SessionContext  # noqa: E402
 from app.models import Location, Video  # noqa: E402
@@ -410,15 +413,26 @@ def _next_letters():
         yield letters
 
 
-async def main(apply: bool, concurrency: int) -> None:
+async def main(apply: bool, concurrency: int, scope: str) -> None:
     frames_dir = Path(f"/tmp/visual_filter_ads_frames_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}")
     frames_dir.mkdir(parents=True, exist_ok=True)
     print(f"抽出来的帧留存在: {frames_dir}（不会自动清理，方便事后人工核对）", flush=True)
-    print(f"并发度={concurrency}", flush=True)
+    print(f"并发度={concurrency}，scope={scope}", flush=True)
     semaphore = asyncio.Semaphore(concurrency)
 
     async with SessionContext() as session:
-        result = await session.execute(select(Location).where(Location.site.startswith("ADS_")))
+        # 2026-12-10加scope参数：脚本名字虽然叫ads_locations，但同一套
+        # 视觉一致性检查对"新数据"(走session_naming.py规范命名的location，
+        # site不以ADS_开头)同样适用——新数据量小(3161条vs ADS的22507条)，
+        # 适合先用来快速验证整套逻辑(锚点自检/超时处理/递归分组)有没有
+        # 跑对，不用在ADS这个大数据集上死等。
+        if scope == "ads":
+            site_filter = Location.site.startswith("ADS_")
+        elif scope == "non-ads":
+            site_filter = ~Location.site.startswith("ADS_")
+        else:  # "all"
+            site_filter = true()
+        result = await session.execute(select(Location).where(site_filter))
         locations = result.scalars().all()
         print(f"待检查location数: {len(locations)}", flush=True)
 
@@ -561,5 +575,10 @@ if __name__ == "__main__":
         help="同时跑几个视频的抽帧+比对，默认16——跟refresh_srt_fields.py同样的量级，"
              "NAS扛不住就往下调，想更快可以往上调",
     )
+    parser.add_argument(
+        "--scope", choices=["ads", "non-ads", "all"], default="ads",
+        help="处理哪些location——ads(默认，site以ADS_开头，老数据清洗)、"
+             "non-ads(新数据，走session_naming.py规范命名的)、all(两边都要)",
+    )
     args = parser.parse_args()
-    asyncio.run(main(args.apply, args.concurrency))
+    asyncio.run(main(args.apply, args.concurrency, args.scope))
