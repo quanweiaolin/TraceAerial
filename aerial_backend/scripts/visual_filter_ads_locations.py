@@ -31,6 +31,19 @@
    自检通过的锚点(整池子都不稳，放弃自动处理，原样保留、打印警告留
    给人工看)。
 
+2026-12-10再次改(跟人确认的新约束)：学生那边已经开始把location_id合并
+进location_name用了，已有的location_id(尤其是第一轮留在原location的
+那个"大头")不能因为这套自动检查而发生大的变动——真正应该被拆出去的，
+只能是"确认看出不一样"(ok_false)的视频；"没法确认"(inconclusive，
+比如比对超时/抽帧失败)的视频，不能因为暂时没法判断就被挪出大头、
+送进"游离池"递归重新分组——那样等于让机器负载的偶然波动决定了location_id
+该怎么变，跟"大头要稳定"的要求直接冲突。所以第3步的三态结果现在这样
+处理：ok_true和inconclusive都留在锚点这一组(第一轮=大头不动，不管
+是真的匹配还是没法确认)；只有ok_false才会被送进游离池、参与递归拆分。
+被保留下来的inconclusive视频会单独计数打印、存进`results.json`每组的
+`inconclusive_sha256`里，方便事后人工抽查"这些到底是真的一样还是侦察
+不到的巧合"，但自动流程不会因为它们而去动已有的location_id。
+
 site命名：第二轮起新建的每一组，site=`{原site}{字母}`(比如原location是
 `ADS_YL_13_1`，第一组新location叫`ADS_YL_13_1a`，第二组`ADS_YL_13_1b`，
 不管这一组是1条视频还是好几条，按字母顺延)——用字母不用数字后缀，是因为
@@ -70,7 +83,7 @@ import json
 import string
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -240,6 +253,10 @@ class Group:
     anchor_frames: dict[str, str]  # 锚点的首/中/尾三帧临时路径，用来持久化缓存
     members: list[Video]
     round_no: int  # 第1轮(=1)留在原location，第2轮起新建location
+    inconclusive_members: list[Video] = field(default_factory=list)
+    # 上面members里混着的、跟锚点比对"没法确认"(超时/抽帧失败)的子集——
+    # 保守地留在这一组、不参与递归拆分，但单独记一份名单方便人工抽查
+    # (2026-12-10新约束，见模块docstring)
 
 
 async def _extract_and_match(
@@ -351,21 +368,25 @@ async def cluster_visually(
         for video in to_match
     ))
     matched = [anchor]
-    unmatched = []
-    inconclusive_members = 0
+    unmatched = []  # 只有ok_false(真的确认对不上)才会进这里，参与递归拆分
+    inconclusive_members: list[Video] = []  # 超时/抽帧失败，保守地留在matched里，不拆
     for video, result in results:
-        if result == _RESULT_OK_TRUE:
-            matched.append(video)
-        else:
-            if result == _RESULT_INCONCLUSIVE:
-                inconclusive_members += 1
+        if result == _RESULT_OK_FALSE:
             unmatched.append(video)
+        else:
+            matched.append(video)
+            if result == _RESULT_INCONCLUSIVE:
+                inconclusive_members.append(video)
 
     print(
-        f"    [{tag_prefix}/第{round_no}轮] 锚点={anchor.sha256.hex()[:10]}，本组{len(matched)}条，"
-        f"剩余游离{len(unmatched)}条" + (f"(其中{inconclusive_members}条是超时/抽帧失败，不是真的确认对不上)" if inconclusive_members else "")
+        f"    [{tag_prefix}/第{round_no}轮] 锚点={anchor.sha256.hex()[:10]}，本组{len(matched)}条"
+        + (f"(其中{len(inconclusive_members)}条超时/抽帧失败没法确认，保守保留在本组，建议人工抽查)" if inconclusive_members else "")
+        + f"，确认视觉不一致游离{len(unmatched)}条"
     , flush=True)
-    groups = [Group(anchor=anchor, anchor_frames=anchor_frames, members=matched, round_no=round_no)]
+    groups = [Group(
+        anchor=anchor, anchor_frames=anchor_frames, members=matched, round_no=round_no,
+        inconclusive_members=inconclusive_members,
+    )]
 
     if len(unmatched) >= 2 and round_no < _MAX_ROUNDS:
         sub_groups, residual, sub_unstable = await cluster_visually(
@@ -478,6 +499,9 @@ async def main(concurrency: int, scope: str) -> None:
                     "anchor_sha256": group.anchor.sha256.hex(),
                     "anchor_frames": group.anchor_frames,
                     "member_sha256": [v.sha256.hex() for v in group.members],
+                    # member_sha256的子集，没法确认(超时/抽帧失败)、保守留在本组，
+                    # 不是真的验证过匹配——人工抽查用，apply脚本不需要特殊处理
+                    "inconclusive_sha256": [v.sha256.hex() for v in group.inconclusive_members],
                 })
 
             if len(new_group_sites) > FRAGMENT_ALERT_THRESHOLD:

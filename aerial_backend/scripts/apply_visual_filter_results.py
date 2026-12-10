@@ -52,6 +52,32 @@ async def main(results_file: str, apply: bool) -> None:
     print(f"快照生成时间: {data['generated_at']}，scope={data['scope']}")
     print(f"待写入location数: {len(data['locations'])}")
 
+    # 2026-12-10加：写库前先按"流失占比"从高到低打印一遍缺口摘要——每条
+    # 视频的location_id变更本身已经靠下面的record_change(location_change_
+    # history.old_value)留痕，等于天然的备份；这里额外加的是"看得见"：
+    # 一眼看出哪些location这一轮变动最大，方便决定要不要先核实再--apply，
+    # 不用等commit完了再去数据库里反查
+    drift_rows = []
+    for loc_payload in data["locations"]:
+        total = (
+            len(loc_payload["residual_sha256"]) + len(loc_payload["unstable_sha256"])
+            + sum(len(g["member_sha256"]) for g in loc_payload["groups"])
+        )
+        moved = sum(len(g["member_sha256"]) for g in loc_payload["groups"] if g["round_no"] > 1)
+        unstable_n = len(loc_payload["unstable_sha256"])
+        ratio = (moved + unstable_n) / total if total else 0.0
+        if moved or unstable_n:
+            drift_rows.append((ratio, loc_payload["original_site"], total, moved, unstable_n, len(loc_payload["groups"]) - 1))
+    if drift_rows:
+        drift_rows.sort(key=lambda row: row[0], reverse=True)
+        print("\n流失占比从高到低(只列有变动的location)：")
+        for ratio, site, total, moved, unstable_n, n_new in drift_rows:
+            print(
+                f"    [{site}] 共{total}条，拆出{moved}条到{n_new}个新location，"
+                f"排除{unstable_n}条(visual_stable=False)，流失占比{ratio:.0%}"
+            )
+        print()
+
     total_new_groups = 0
     total_moved = 0
     total_unstable = 0
