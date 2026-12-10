@@ -10,12 +10,14 @@
 
 对每个location的JSON记录做的事：
 1. `groups`里`round_no==1`的那一组：site就是这个location自己的site(没有
-   新建)，把锚点帧路径写进`Location.representative_frames`，这一组全部
+   新建)，把锚点帧路径写进`Location.representative_frames`，锚点视频
+   sha256写进`Location.representative_video_sha256`(2026-12-10补，之前
+   漏写了这个关联，只存了图片路径、没存是哪条视频抽的)，这一组全部
    成员(不只是锚点)标`Video.location_id_definite=True`。
 2. `round_no>1`的每一组：新建一个`Location`(site是JSON里已经算好的名字，
-   比如`ADS_YL_13_1a`)，把`representative_frames`设好，这一组的视频
-   `location_id`改指过去，同样标`location_id_definite=True`，写一条
-   `location_change_history`记录。
+   比如`ADS_YL_13_1a`)，`representative_frames`/`representative_video_
+   sha256`同上设好，这一组的视频`location_id`改指过去，同样标
+   `location_id_definite=True`，写一条`location_change_history`记录。
 3. `unstable_sha256`列的视频：`location_id`清空，写一条`location_change_
    history`记录，理由是"visual_stable=False"。
 4. 一个location新建的子location数超过`FRAGMENT_ALERT_THRESHOLD`(跟慢
@@ -174,6 +176,7 @@ async def main(results_file: str, apply: bool) -> None:
                         persisted = _persist_frames(group["anchor_frames"], loc.site)
                         if persisted is not None:
                             loc.representative_frames = persisted
+                            loc.representative_video_sha256 = anchor_sha256
                         for sha256_hex in group["member_sha256"]:
                             video = await session.get(Video, bytes.fromhex(sha256_hex))
                             if video is not None:
@@ -186,15 +189,16 @@ async def main(results_file: str, apply: bool) -> None:
                 total_moved += len(group["member_sha256"])
                 print(f"[{loc.site}] -> 新建location {new_site}，{len(group['member_sha256'])}条")
                 if apply:
+                    anchor_sha256 = bytes.fromhex(group["anchor_sha256"])
                     persisted = _persist_frames(group["anchor_frames"], new_site)
                     new_location = Location(
                         city=loc_payload["city"], site=new_site,
                         threshold_meters=loc_payload["threshold_meters"],
                         representative_frames=persisted,
+                        representative_video_sha256=anchor_sha256 if persisted is not None else None,
                     )
                     session.add(new_location)
                     await session.flush()
-                    anchor_sha256 = bytes.fromhex(group["anchor_sha256"])
                     for sha256_hex in group["member_sha256"]:
                         video = await session.get(Video, bytes.fromhex(sha256_hex))
                         if video is None:
