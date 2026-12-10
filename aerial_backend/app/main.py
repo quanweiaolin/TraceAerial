@@ -22,7 +22,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.routers import (
     aliyun_status,
     aliyun_urgent_download,
-    location_review,
     pipeline_artifacts,
     videos,
 )
@@ -121,7 +120,6 @@ app.include_router(videos.router)
 app.include_router(aliyun_status.router)
 app.include_router(aliyun_urgent_download.router)
 app.include_router(pipeline_artifacts.router)
-app.include_router(location_review.router)
 
 
 @app.post("/scan/trigger")

@@ -152,12 +152,13 @@ class Location(Base):
     location_group_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("location_groups.id")
     )
-    # 这个location目前用哪张截图代表它，供以后的视频跟它做视觉比对；
-    # 刚建的新location一开始是空的，见Task5里"确认时反向回填"的逻辑
+    # 这个location目前用哪张截图代表它，供以后的视频跟它做视觉比对——
+    # 2026-12-10下线location_review_web/这套人工复核流程后，没有代码再
+    # 写这个字段了，字段和历史数据保留，不删
     representative_frame_path: Mapped[str | None] = mapped_column(Text)
     # 这个location目前用哪条视频代表它，供以后视频级别的GPS/画面比对参考；
-    # 回填时机跟representative_frame_path一致，见location_review.py的
-    # apply_human_decision
+    # 同上，写入逻辑(原location_review.py的apply_human_decision)已经
+    # 下线，字段和历史数据保留
     representative_video_sha256: Mapped[bytes | None] = mapped_column(
         LargeBinary(32), ForeignKey("videos.sha256")
     )
