@@ -41,12 +41,6 @@ site命名：第二轮起新建的每一组，site=`{原site}{字母}`(比如原
 本脚本只做"拆分/重组"不做"跨location合并"——GPS因为飘导致一个地方被
 拆成好几个独立location这种情况，交给人去Groups页面手动合并。
 
-证据留存：不新建表，复用现有的`location_change_history`——这张表本来就是
-给"字段变了、谁变的、为什么"用的，这里给每条被挪到新location的视频写一条
-`field_name="location_id"`的记录，`reason`里带比对结果摘要+帧文件路径，
-`changed_by`留空(脚本驱动，不是人工决策)。帧图本身留存在磁盘(不自动清理)，
-`reason`只存路径引用，方便人工事后调出来看一眼而不用重新计算一遍。
-
 复用`app/services/location_visual_match.py`的`compare_frames`(SIFT+RANSAC，
 阈值内点数≥12、内点率≥0.35，跟extern/AD_pipeline_1的match_policy.
 with_auto_acceptance一致，2026-12-09确认过两边口径对得上，不用改)。
@@ -56,22 +50,27 @@ with_auto_acceptance一致，2026-12-09确认过两边口径对得上，不用�
 location，数据量小得多，3161条vs ADS的22507条，适合先验证整套逻辑)，
 `--scope all`两边都处理。
 
+2026-12-10改：这个脚本现在**只算不写库**——production机子负载极不稳定，
+算一遍可能要好几个小时，不该每次"要不要入库"都重新跑一遍。算完把结果
+(每个location分出了哪几组、每组锚点是谁、哪些视频被判定visual_stable=
+False)存成一份JSON快照(`<frames_dir>/results.json`)，review这份结果没
+问题之后，用`scripts/apply_visual_filter_results.py`读这份JSON去写库——
+那个脚本只做DB写入，不碰ffmpeg/SIFT，秒级完成，想什么时候写、写几次都
+行，不用重新跑这个慢流程。
+
 用法：
-    uv run python scripts/visual_filter_ads_locations.py [--concurrency 16]
-    # 不加--apply是dry-run，打印每个location的分组结果(每组锚点是谁、
-    # 成员有哪些、游离池多轮递归的情况)，确认没问题再加--apply正式写
-    #     uv run python scripts/visual_filter_ads_locations.py --apply
+    uv run python scripts/visual_filter_ads_locations.py [--concurrency 16] [--scope ads]
     # --concurrency控制同时抽帧/比对几条视频(2026-12-10加，默认16，
     # 跟refresh_srt_fields.py同一个量级)，这批数据量大、单线程跑一次要
     # 好几天，production机子上NAS还有别的任务在抢资源，不并发基本跑不完
 """
 import argparse
 import asyncio
-import shutil
+import json
 import string
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -83,9 +82,7 @@ from sqlalchemy import select, true  # noqa: E402
 
 from app.db import SessionContext  # noqa: E402
 from app.models import Location, Video  # noqa: E402
-from app.services.location_history import record_change  # noqa: E402
 from app.services.location_visual_match import compare_frames  # noqa: E402
-from app.services.notifier import send_feishu_message  # noqa: E402
 from app.services.video_metadata import probe_video  # noqa: E402
 
 _FRAME_POSITIONS = ("first", "middle", "last")
@@ -98,10 +95,6 @@ PREFIX_LOCATION_CLUSTERING = "【地点聚类】"
 # 混了好几个真实地方(不只是个别视频拍差了)，直接飞书提醒人去看，不等到
 # 更夸张的数字(2026-12-09跟人确认，先定5，不是之前讨论过的12)
 FRAGMENT_ALERT_THRESHOLD = 5
-
-# 锚点帧缓存的持久化目录——本地盘(不是NAS网络挂载)，暂时先放这里，以后
-# 跟NAS管理同学对齐后只用改这一个常量，不用改调用它的逻辑
-FRAMES_STORAGE_DIR = Path("/mnt/Expansion2/location_representative_frames")
 
 
 def _is_valid_image(path: str) -> bool:
@@ -383,25 +376,6 @@ async def cluster_visually(
     return groups, unmatched, unstable
 
 
-def persist_representative_frames(site: str, anchor_frames: dict[str, str]) -> dict[str, str]:
-    """把锚点三帧从临时目录拷贝到持久化目录(FRAMES_STORAGE_DIR)，文件名用
-    site打头，不会跟别的location冲突；返回新路径，写进Location.
-    representative_frames。拷贝失败(比如目录没权限/磁盘问题)不抛异常中断
-    整个脚本——这是锦上添花的缓存，不是这次拆分/重组本身的必要条件，拷贝
-    失败只打印警告，下次视觉检查会被迫重新抽帧，但不影响这次的分组结果。"""
-    FRAMES_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
-    saved: dict[str, str] = {}
-    for position, src in anchor_frames.items():
-        dest = FRAMES_STORAGE_DIR / f"{site}_{position}.jpg"
-        try:
-            shutil.copyfile(src, dest)
-        except OSError as exc:
-            print(f"    [警告] {site}的{position}帧持久化失败: {exc}", flush=True)
-            continue
-        saved[position] = str(dest)
-    return saved
-
-
 def _next_letters():
     """a, b, c, ..., z, aa, ab, ... 不设上限。"""
     for n in range(1, 10**6):
@@ -413,7 +387,7 @@ def _next_letters():
         yield letters
 
 
-async def main(apply: bool, concurrency: int, scope: str) -> None:
+async def main(concurrency: int, scope: str) -> None:
     frames_dir = Path(f"/tmp/visual_filter_ads_frames_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}")
     frames_dir.mkdir(parents=True, exist_ok=True)
     print(f"抽出来的帧留存在: {frames_dir}（不会自动清理，方便事后人工核对）", flush=True)
@@ -466,110 +440,83 @@ async def main(apply: bool, concurrency: int, scope: str) -> None:
         compute_results = await asyncio.gather(*(_compute_one(loc, members) for loc, members in eligible))
         print(f"\n并发计算全部完成({len(eligible)}个location)，开始串行写入...\n", flush=True)
 
+        # 2026-12-10改：这个脚本只负责算(抽帧+SIFT比对，production机子上
+        # 这部分慢且不可控)，不再自己写库——算完把结果存成一份JSON快照，
+        # 写库这件事交给scripts/apply_visual_filter_results.py这个单独
+        # 的小脚本去做(秒级完成，不碰ffmpeg/SIFT)。这样review结果觉得
+        # 可以了，直接拿这份JSON去入库，不用因为"要入库"就重新跑一遍这个
+        # 慢流程——机器负载这么不稳定，重新跑一遍不但浪费时间，结果还
+        # 可能因为超时触发点不一样而跟上次不完全相同
         total_new_groups = 0
         total_moved = 0
         total_unstable = 0
+        locations_payload = []
         for loc, groups, residual, unstable in compute_results:
             print(f"[{loc.site}]", flush=True)
             if residual:
                 print(f"    最终残留{len(residual)}条未能自动分组，原样留在{loc.site}，不动", flush=True)
             if unstable:
                 total_unstable += len(unstable)
-                print(
-                    f"    共{len(unstable)}条判定visual_stable=False，"
-                    f"{'将' if apply else '会'}清空location_id", flush=True
-                )
-                if apply:
-                    for video in unstable:
-                        record_change(
-                            session,
-                            entity_type="video",
-                            entity_id=video.sha256.hex(),
-                            field_name="location_id",
-                            old_value=str(video.location_id),
-                            new_value=None,
-                            changed_by=None,
-                            reason=(
-                                "visual_filter_ads_locations.py: 首/中/尾三帧互相对不上"
-                                f"(visual_stable=False)，等同is_stable=False处理，排除出聚类；"
-                                f"抽帧留存于{frames_dir}"
-                            ),
-                        )
-                        video.location_id = None
+                print(f"    共{len(unstable)}条判定visual_stable=False，会清空location_id", flush=True)
 
             new_group_sites: list[str] = []
+            groups_payload = []
             letters = _next_letters()
             for group in groups:
-                if group.round_no == 1:
-                    # 第1轮留在原location，不新建行，但锚点帧缓存照样要存
-                    if apply:
-                        loc.representative_frames = persist_representative_frames(
-                            loc.site, group.anchor_frames
-                        )
-                    continue
-
-                new_site = f"{loc.site}{next(letters)}"
-                new_group_sites.append(new_site)
-                total_new_groups += 1
-                print(
-                    f"    -> 新建location {new_site}，{len(group.members)}条"
-                    f"(锚点{group.anchor.sha256.hex()[:10]})"
-                , flush=True)
-                if apply:
-                    new_location = Location(
-                        city=loc.city, site=new_site, threshold_meters=loc.threshold_meters
-                    )
-                    new_location.representative_frames = persist_representative_frames(
-                        new_site, group.anchor_frames
-                    )
-                    session.add(new_location)
-                    await session.flush()
-                    for video in group.members:
-                        old_location_id = video.location_id
-                        record_change(
-                            session,
-                            entity_type="video",
-                            entity_id=video.sha256.hex(),
-                            field_name="location_id",
-                            old_value=str(old_location_id),
-                            new_value=str(new_location.id),
-                            changed_by=None,
-                            reason=(
-                                f"visual_filter_ads_locations.py: 跟{loc.site}的锚点视觉不一致，"
-                                f"重新分到{new_site}；抽帧留存于{frames_dir}"
-                            ),
-                        )
-                        video.location_id = new_location.id
-                        total_moved += 1
+                new_site = loc.site if group.round_no == 1 else f"{loc.site}{next(letters)}"
+                if group.round_no > 1:
+                    new_group_sites.append(new_site)
+                    total_new_groups += 1
+                    total_moved += len(group.members)
+                    print(
+                        f"    -> 新建location {new_site}，{len(group.members)}条"
+                        f"(锚点{group.anchor.sha256.hex()[:10]})"
+                    , flush=True)
+                groups_payload.append({
+                    "round_no": group.round_no,
+                    "site": new_site,  # round_no=1时就是原location自己的site，不新建
+                    "anchor_sha256": group.anchor.sha256.hex(),
+                    "anchor_frames": group.anchor_frames,
+                    "member_sha256": [v.sha256.hex() for v in group.members],
+                })
 
             if len(new_group_sites) > FRAGMENT_ALERT_THRESHOLD:
-                alert_text = (
-                    f"{PREFIX_LOCATION_CLUSTERING} {loc.site} 下视觉拆分出"
-                    f"{len(new_group_sites)}个子地点，超过{FRAGMENT_ALERT_THRESHOLD}个，"
-                    f"建议人工核实：{', '.join(new_group_sites)}"
-                )
-                print(f"    ⚠️ {alert_text}", flush=True)
-                if apply:
-                    await send_feishu_message(alert_text)
+                print(
+                    f"    ⚠️ {loc.site} 下视觉拆分出{len(new_group_sites)}个子地点，"
+                    f"超过{FRAGMENT_ALERT_THRESHOLD}个，建议人工核实：{', '.join(new_group_sites)}"
+                , flush=True)
 
-        if apply:
-            await session.commit()
-            print(
-                f"\n已写入数据库(--apply)：新建{total_new_groups}个location，"
-                f"挪动{total_moved}条视频，{total_unstable}条判定visual_stable=False并清空location_id",
-                flush=True,
-            )
-        else:
-            print(
-                f"\n这是dry-run，会新建{total_new_groups}个location、挪动{total_moved}条视频、"
-                f"{total_unstable}条判定visual_stable=False，确认没问题后加 --apply 重新跑一遍",
-                flush=True,
-            )
+            locations_payload.append({
+                "original_location_id": loc.id,
+                "original_site": loc.site,
+                "city": loc.city,
+                "threshold_meters": loc.threshold_meters,
+                "groups": groups_payload,
+                "residual_sha256": [v.sha256.hex() for v in residual],
+                "unstable_sha256": [v.sha256.hex() for v in unstable],
+            })
+
+        results_path = frames_dir / "results.json"
+        results_path.write_text(json.dumps({
+            "scope": scope,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "frames_dir": str(frames_dir),
+            "locations": locations_payload,
+        }, ensure_ascii=False, indent=2))
+
+        print(
+            f"\n计算完成：会新建{total_new_groups}个location、挪动{total_moved}条视频、"
+            f"{total_unstable}条判定visual_stable=False。\n"
+            f"结果已存到: {results_path}\n"
+            f"确认结果没问题后，跑:\n"
+            f"    uv run python scripts/apply_visual_filter_results.py --results-file {results_path} --apply\n"
+            f"不用重新跑这个慢脚本。",
+            flush=True,
+        )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--apply", action="store_true", help="不加这个参数只是dry-run，确认没问题后加这个才真的写入")
     parser.add_argument(
         "--concurrency", type=int, default=16,
         help="同时跑几个视频的抽帧+比对，默认16——跟refresh_srt_fields.py同样的量级，"
@@ -581,4 +528,4 @@ if __name__ == "__main__":
              "non-ads(新数据，走session_naming.py规范命名的)、all(两边都要)",
     )
     args = parser.parse_args()
-    asyncio.run(main(args.apply, args.concurrency, args.scope))
+    asyncio.run(main(args.concurrency, args.scope))
