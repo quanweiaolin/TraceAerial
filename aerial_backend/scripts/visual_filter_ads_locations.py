@@ -163,18 +163,42 @@ def extract_three_frames(video_path: str, frames_dir: str, tag: str) -> dict[str
     return frames if len(frames) == 3 else None
 
 
-def frames_self_consistent(frames: dict[str, str]) -> bool:
+_COMPARE_TIMEOUT_SECONDS = 60.0  # 单次SIFT+RANSAC比对的超时——2026-12-10
+# 生产环境实测发现：ffmpeg抽帧本身有超时保护，但compare_frames这个纯CPU
+# 调用完全没有，某一对图片一旦触发SIFT的病态情况(卡死不返回)，这个
+# semaphore槽位会永久占住不释放——多撞上几次，16个并发槽位会被陆续耗光，
+# 整条流水线表现成"进程还活着、线程数一直涨、但完全没有新进度"。
+
+
+async def _compare_frames_with_timeout(path_a: str, path_b: str) -> dict:
+    """compare_frames包一层超时——用asyncio.wait_for只能让调用方(asyncio
+    任务)不再傻等，不能真的强制杀掉卡住的那个OS线程(Python没有安全的办法
+    强行终止一个正在执行C扩展代码的线程)，所以超时之后那个线程会变成
+    "泄漏"的，继续占着一点CPU直到整个脚本进程退出——但至少不会让semaphore
+    槽位/事件循环被永久拖死，这是能做到的最好权衡。"""
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(compare_frames, path_a, path_b), timeout=_COMPARE_TIMEOUT_SECONDS
+        )
+    except asyncio.TimeoutError:
+        return {
+            "matched": False, "inliers": 0, "inlier_ratio": 0.0, "auto_accepted": False,
+            "auto_reason": f"SIFT比对超过{_COMPARE_TIMEOUT_SECONDS:.0f}秒未完成，判定超时失败",
+        }
+
+
+async def frames_self_consistent(frames: dict[str, str]) -> bool:
     """锚点自检：首/中/尾三帧互相两两比，全部auto_accepted才算自己稳。"""
     for pos_a, pos_b in combinations(_FRAME_POSITIONS, 2):
-        verdict = compare_frames(frames[pos_a], frames[pos_b])
+        verdict = await _compare_frames_with_timeout(frames[pos_a], frames[pos_b])
         if not verdict["auto_accepted"]:
             return False
     return True
 
 
-def matches_anchor(anchor_frames: dict[str, str], video_frames: dict[str, str]) -> tuple[bool, str]:
+async def matches_anchor(anchor_frames: dict[str, str], video_frames: dict[str, str]) -> tuple[bool, str]:
     for position in _FRAME_POSITIONS:
-        verdict = compare_frames(anchor_frames[position], video_frames[position])
+        verdict = await _compare_frames_with_timeout(anchor_frames[position], video_frames[position])
         if not verdict["auto_accepted"]:
             return False, f"{position}帧不匹配: {verdict['auto_reason']}"
     return True, ""
@@ -202,7 +226,7 @@ async def _extract_and_match(
         video_frames = await asyncio.to_thread(extract_three_frames, video.storage_path, frames_dir, tag)
         if video_frames is None:
             return video, False
-        ok, _reason = await asyncio.to_thread(matches_anchor, anchor_frames, video_frames)
+        ok, _reason = await matches_anchor(anchor_frames, video_frames)
         return video, ok
 
 
@@ -242,7 +266,7 @@ async def cluster_visually(
             # 这个约束在任何阶段都成立
             candidate_frames = await asyncio.to_thread(extract_three_frames, candidate.storage_path, frames_dir, tag)
             if candidate_frames is not None:
-                is_consistent = await asyncio.to_thread(frames_self_consistent, candidate_frames)
+                is_consistent = await frames_self_consistent(candidate_frames)
             else:
                 is_consistent = False
         if candidate_frames is None:
