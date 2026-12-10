@@ -11,6 +11,14 @@ code。CLEAN_CODE_MODELS这张表是2026-12-08用verify_ads_device_models.py
 传播逻辑：这28个code里，即使有极少数视频自己的MP4标签丢了(重新编码)，
 因为整个code已经验证过只出现一种型号，没有竞争候选，所以可以放心不分青
 红皂白地把这个型号写给code下全部视频，包括没有标签的那些。
+
+2026-12-10加：上面提到的"剩下18个全部无标签"的code，学生那边手动查清楚
+了17个(只有ADS_GZX_18还是确定不了，继续留着不处理)——这批是学生直接给
+的短代号(m3e/air2/mini3pro)，不是ffprobe原始encoder标签，所以跟
+CLEAN_CODE_MODELS走的映射路径不一样：不经过ENCODER_TO_SHORT_CODE这层
+翻译，直接拿短代号传给_get_or_create_device。两批数据来源不同、人工
+确认的依据不同，所以分两张表写，不合并，保留"这条数据是怎么来的"这个
+信息。
 """
 from __future__ import annotations
 
@@ -71,6 +79,27 @@ CLEAN_CODE_MODELS: dict[str, str] = {
     "ADS_BS_16": "DJI DJIMavic3 Enterprise",
 }
 
+# code -> 短代号，直接来自学生人工确认(2026-12-10)，不经过ENCODER_TO_SHORT_CODE
+CODE_TO_SHORT_MODEL_BATCH2: dict[str, str] = {
+    "ADS_4_4": "m3e",
+    "ADS_4_8": "m3e",
+    "ADS_4_9": "m3e",
+    "ADS_2_7": "m3e",
+    "ADS_2_2": "m3e",
+    "ADS_1_1": "m3e",
+    "ADS_3_1": "m3e",
+    "ADS_HYX_32": "air2",
+    "ADS_HYX_29": "air2",
+    "ADS_3_10": "m3e",
+    "ADS_HX_26": "mini3pro",
+    "ADS_WZY_22": "m3e",
+    "ADS_WZY_17": "m3e",
+    "ADS_KHR_19": "m3e",
+    "ADS_WZY_20": "m3e",
+    "ADS_HYX_31": "air2",
+    "ADS_HYX_30": "air2",
+}
+
 
 async def main(apply: bool) -> None:
     async with SessionContext() as session:
@@ -81,14 +110,15 @@ async def main(apply: bool) -> None:
         rows = result.all()
         ads_rows = [(sha256, path, device_id) for sha256, path, device_id in rows if ADS_CODE_RE.search(path)]
 
-        to_update: dict[str, list[bytes]] = {}  # encoder_tag -> [sha256,...]
+        to_update: dict[str, list[bytes]] = {}  # 短代号 -> [sha256,...]
         already_has_device = 0
         not_in_scope = 0
 
         for sha256, path, device_id in ads_rows:
             code = ADS_CODE_RE.search(path).group(1)
             model_tag = CLEAN_CODE_MODELS.get(code)
-            if model_tag is None:
+            short_code = ENCODER_TO_SHORT_CODE[model_tag] if model_tag else CODE_TO_SHORT_MODEL_BATCH2.get(code)
+            if short_code is None:
                 not_in_scope += 1
                 continue
             if device_id is not None:
@@ -96,20 +126,18 @@ async def main(apply: bool) -> None:
                 # 不负责纠正已有数据
                 already_has_device += 1
                 continue
-            to_update.setdefault(model_tag, []).append(sha256)
+            to_update.setdefault(short_code, []).append(sha256)
 
         print(f"ADS老数据总视频数: {len(ads_rows)}")
-        print(f"不在28个干净code范围内，跳过: {not_in_scope}")
+        print(f"不在已确认型号的code范围内，跳过(含ADS_GZX_18等仍未知的): {not_in_scope}")
         print(f"已经有device_id(不覆盖): {already_has_device}")
-        for model_tag, shas in to_update.items():
-            short_code = ENCODER_TO_SHORT_CODE[model_tag]
-            print(f"将写入 device={short_code}({model_tag}): {len(shas)}条")
+        for short_code, shas in to_update.items():
+            print(f"将写入 device={short_code}: {len(shas)}条")
         total_to_write = sum(len(v) for v in to_update.values())
         print(f"共{total_to_write}条视频将被更新")
 
         if apply:
-            for model_tag, shas in to_update.items():
-                short_code = ENCODER_TO_SHORT_CODE[model_tag]
+            for short_code, shas in to_update.items():
                 device_id = await _get_or_create_device(session, short_code)
                 for sha256 in shas:
                     video = await session.get(Video, sha256)
