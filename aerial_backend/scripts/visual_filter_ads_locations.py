@@ -163,11 +163,20 @@ def extract_three_frames(video_path: str, frames_dir: str, tag: str) -> dict[str
     return frames if len(frames) == 3 else None
 
 
-_COMPARE_TIMEOUT_SECONDS = 60.0  # 单次SIFT+RANSAC比对的超时——2026-12-10
+_COMPARE_TIMEOUT_SECONDS = 180.0  # 单次SIFT+RANSAC比对的超时——2026-12-10
 # 生产环境实测发现：ffmpeg抽帧本身有超时保护，但compare_frames这个纯CPU
 # 调用完全没有，某一对图片一旦触发SIFT的病态情况(卡死不返回)，这个
 # semaphore槽位会永久占住不释放——多撞上几次，16个并发槽位会被陆续耗光，
 # 整条流水线表现成"进程还活着、线程数一直涨、但完全没有新进度"。
+#
+# 2026-12-10当天再次实测：生产机当时load average 200-300+(80核超卖3-4倍)，
+# 单独跑SIFT detectAndCompute隔离测试只要4.6秒，但在这种负载下一次完整
+# compare_frames(2次SIFT+匹配+RANSAC)排队等CPU能轻松超过60秒——不是SIFT
+# 真的卡死，是机器太挤。原来60秒的阈值在这种负载下几乎每次都会触发，而且
+# (在这次修复之前)超时被错误当成"真的比对不一致"，导致几乎全部视频被
+# 错判visual_stable=False。现在超时已经单独处理、不会再污染判定结果，
+# 但阈值还是调宽到180秒，减少"明明没问题只是排队"触发超时、把这条视频
+# 打成inconclusive(浪费这次机会、要等下一轮重试)的频率。
 
 
 async def _compare_frames_with_timeout(path_a: str, path_b: str) -> dict:
@@ -175,7 +184,16 @@ async def _compare_frames_with_timeout(path_a: str, path_b: str) -> dict:
     任务)不再傻等，不能真的强制杀掉卡住的那个OS线程(Python没有安全的办法
     强行终止一个正在执行C扩展代码的线程)，所以超时之后那个线程会变成
     "泄漏"的，继续占着一点CPU直到整个脚本进程退出——但至少不会让semaphore
-    槽位/事件循环被永久拖死，这是能做到的最好权衡。"""
+    槽位/事件循环被永久拖死，这是能做到的最好权衡。
+
+    2026-12-10修复一个真实事故：超时结果原来跟"SIFT真的判定不匹配"用的
+    是同一个`auto_accepted=False`，production机子负载暴涨到load 300+、
+    swap打满的时候，几乎每一次比对都触发了60秒超时，而不是真的拍到了
+    不一样的画面——但代码把这些超时全部当成"真的不匹配"，导致几乎全部
+    视频被错误判定visual_stable=False、整条排除出聚类。这是严重bug，
+    已经产生过一次错误的dry-run结果(没有--apply，没有真的写库，但必须
+    修复才能继续跑)。修复：超时和"真的不匹配"必须是两个不同的结果，
+    这里加一个独立的`timed_out`标记，调用方必须分开处理，不能混为一谈。"""
     try:
         return await asyncio.wait_for(
             asyncio.to_thread(compare_frames, path_a, path_b), timeout=_COMPARE_TIMEOUT_SECONDS
@@ -183,25 +201,41 @@ async def _compare_frames_with_timeout(path_a: str, path_b: str) -> dict:
     except asyncio.TimeoutError:
         return {
             "matched": False, "inliers": 0, "inlier_ratio": 0.0, "auto_accepted": False,
-            "auto_reason": f"SIFT比对超过{_COMPARE_TIMEOUT_SECONDS:.0f}秒未完成，判定超时失败",
+            "auto_reason": f"SIFT比对超过{_COMPARE_TIMEOUT_SECONDS:.0f}秒未完成(机器负载过高，不代表真的不匹配)",
+            "timed_out": True,
         }
 
 
-async def frames_self_consistent(frames: dict[str, str]) -> bool:
-    """锚点自检：首/中/尾三帧互相两两比，全部auto_accepted才算自己稳。"""
+# 自检/锚点比对的三态结果——"inconclusive"专门给超时用，调用方必须区分
+# "真的确认不一致"(ok_false)和"没法确认"(inconclusive)，不能像2026-12-10
+# 那次事故一样把两者混为一谈
+_RESULT_OK_TRUE = "ok_true"
+_RESULT_OK_FALSE = "ok_false"
+_RESULT_INCONCLUSIVE = "inconclusive"
+
+
+async def frames_self_consistent(frames: dict[str, str]) -> str:
+    """锚点自检：首/中/尾三帧互相两两比。返回三态：ok_true(全部一致)、
+    ok_false(确认了至少一对不一致，不是超时)、inconclusive(至少一次
+    比对超时，没法下结论，不能当成ok_false处理)。"""
     for pos_a, pos_b in combinations(_FRAME_POSITIONS, 2):
         verdict = await _compare_frames_with_timeout(frames[pos_a], frames[pos_b])
+        if verdict.get("timed_out"):
+            return _RESULT_INCONCLUSIVE
         if not verdict["auto_accepted"]:
-            return False
-    return True
+            return _RESULT_OK_FALSE
+    return _RESULT_OK_TRUE
 
 
-async def matches_anchor(anchor_frames: dict[str, str], video_frames: dict[str, str]) -> tuple[bool, str]:
+async def matches_anchor(anchor_frames: dict[str, str], video_frames: dict[str, str]) -> tuple[str, str]:
+    """返回(三态结果, 原因文字)——同frames_self_consistent的三态约定。"""
     for position in _FRAME_POSITIONS:
         verdict = await _compare_frames_with_timeout(anchor_frames[position], video_frames[position])
+        if verdict.get("timed_out"):
+            return _RESULT_INCONCLUSIVE, f"{position}帧比对超时"
         if not verdict["auto_accepted"]:
-            return False, f"{position}帧不匹配: {verdict['auto_reason']}"
-    return True, ""
+            return _RESULT_OK_FALSE, f"{position}帧不匹配: {verdict['auto_reason']}"
+    return _RESULT_OK_TRUE, ""
 
 
 @dataclass
@@ -218,16 +252,17 @@ async def _extract_and_match(
     frames_dir: str,
     tag: str,
     semaphore: asyncio.Semaphore,
-) -> tuple[Video, bool]:
+) -> tuple[Video, str]:
     """并发worker：抽一条视频的三帧、跟锚点比，丢进asyncio.to_thread里跑
     (ffmpeg子进程+cv2解码+SIFT都是阻塞调用，不占事件循环)，外层
-    semaphore控制同时跑多少个，避免NAS/CPU被瞬间打满。"""
+    semaphore控制同时跑多少个，避免NAS/CPU被瞬间打满。返回三态结果
+    (同matches_anchor的约定)，抽帧失败也算inconclusive，不是"确认不匹配"。"""
     async with semaphore:
         video_frames = await asyncio.to_thread(extract_three_frames, video.storage_path, frames_dir, tag)
         if video_frames is None:
-            return video, False
-        ok, _reason = await matches_anchor(anchor_frames, video_frames)
-        return video, ok
+            return video, _RESULT_INCONCLUSIVE
+        result, _reason = await matches_anchor(anchor_frames, video_frames)
+        return video, result
 
 
 async def cluster_visually(
@@ -254,6 +289,7 @@ async def cluster_visually(
     anchor = None
     anchor_frames = None
     extract_failed = 0
+    inconclusive_candidates = 0
     unstable: list[Video] = []
     for candidate in by_duration:
         tag = f"{tag_prefix}_r{round_no}_cand{candidate.sha256.hex()[:10]}"
@@ -266,35 +302,47 @@ async def cluster_visually(
             # 这个约束在任何阶段都成立
             candidate_frames = await asyncio.to_thread(extract_three_frames, candidate.storage_path, frames_dir, tag)
             if candidate_frames is not None:
-                is_consistent = await frames_self_consistent(candidate_frames)
+                consistency = await frames_self_consistent(candidate_frames)
             else:
-                is_consistent = False
+                consistency = None
         if candidate_frames is None:
             extract_failed += 1
             continue
-        if is_consistent:
+        if consistency == _RESULT_OK_TRUE:
             candidate.visual_stable = True
             anchor, anchor_frames = candidate, candidate_frames
             break
-        # 2026-12-09跟人确认：这条视频自己首/中/尾互相都对不上，等同于
-        # is_stable=False的严重程度(只是维度换成画面内容而不是GPS轨迹)——
-        # 整条排除出聚类，不会再被拿去跟任何锚点比对，不留侥幸匹配上的
-        # 可能性
+        if consistency == _RESULT_INCONCLUSIVE:
+            # 2026-12-10修复：超时不等于"确认不一致"，不能在没有真的
+            # 比对出结果的情况下就判visual_stable=False——换下一个候选
+            # 试，这条视频留在池子里，不排除、也不判定
+            inconclusive_candidates += 1
+            continue
+        # 这里是consistency == _RESULT_OK_FALSE：真的比对出了"三帧互相
+        # 对不上"，不是超时——2026-12-09跟人确认，等同于is_stable=False
+        # 的严重程度(只是维度换成画面内容而不是GPS轨迹)，整条排除出聚类，
+        # 不会再被拿去跟任何锚点比对，不留侥幸匹配上的可能性
         candidate.visual_stable = False
         unstable.append(candidate)
 
     remaining_pool = [v for v in pool if v not in unstable]
     if unstable:
         print(
-            f"    [{tag_prefix}/第{round_no}轮] {len(unstable)}个视频自己首/中/尾互相对不上，"
-            f"判定visual_stable=False，整条排除出聚类"
+            f"    [{tag_prefix}/第{round_no}轮] {len(unstable)}个视频自己首/中/尾互相对不上(非超时，"
+            f"真实比对结果)，判定visual_stable=False，整条排除出聚类"
+        , flush=True)
+    if inconclusive_candidates:
+        print(
+            f"    [{tag_prefix}/第{round_no}轮] ⚠️ {inconclusive_candidates}个候选锚点自检超时"
+            f"(机器负载过高，不是真的比对出不一致)，已跳过、不判定visual_stable，留在池子里"
         , flush=True)
 
     if anchor is None:
         if len(remaining_pool) >= 2:
             print(
                 f"    [{tag_prefix}/第{round_no}轮] 排除掉不稳定的之后还剩{len(remaining_pool)}条，"
-                f"但找不到能自检通过的锚点(抽帧失败{extract_failed}个)，原样保留，需要人工看"
+                f"但找不到能自检通过的锚点(抽帧失败{extract_failed}个，自检超时{inconclusive_candidates}个)，"
+                f"原样保留，需要人工看"
             , flush=True)
         return [], remaining_pool, unstable
 
@@ -308,12 +356,18 @@ async def cluster_visually(
     ))
     matched = [anchor]
     unmatched = []
-    for video, ok in results:
-        (matched if ok else unmatched).append(video)
+    inconclusive_members = 0
+    for video, result in results:
+        if result == _RESULT_OK_TRUE:
+            matched.append(video)
+        else:
+            if result == _RESULT_INCONCLUSIVE:
+                inconclusive_members += 1
+            unmatched.append(video)
 
     print(
         f"    [{tag_prefix}/第{round_no}轮] 锚点={anchor.sha256.hex()[:10]}，本组{len(matched)}条，"
-        f"剩余游离{len(unmatched)}条"
+        f"剩余游离{len(unmatched)}条" + (f"(其中{inconclusive_members}条是超时/抽帧失败，不是真的确认对不上)" if inconclusive_members else "")
     , flush=True)
     groups = [Group(anchor=anchor, anchor_frames=anchor_frames, members=matched, round_no=round_no)]
 
