@@ -12,6 +12,14 @@ shanghai_jianchuanroad_mavic4pro_...和nanning_..._mini5pro_...这几个
 会话文件夹就是这样，city/device_id/location_id全部静默留空，没有任何
 报错/提示，排查了好一阵才发现是机型名没加进白名单。
 
+2026-12-10：加air2(不是已有的air2s，是前代老款DJI Mavic Air 2，两款是真实
+存在的不同机型)和air3(同理，不是已有的air3s)——起因是scripts/
+backfill_ads_device_models.py那批ADS老数据人工核实出有几个code用的是
+这两个机型，当时都不在白名单里(air3对应的devices表记录倒是12月8号那批
+backfill --apply时就自动建好了，只是白名单这边一直没补)。跟上面
+mavic4pro/mini5pro同样的教训：不补白名单，以后这两个机型拍的新会话
+文件夹会被扫盘静默跳过。
+
 被两边共用，所以单独拆出来，不然scanner.py想复用aliyun_sync.py这边的正则，
 会跟aliyun_sync.py导入scanner.py的run_scan形成循环import：
   - services/aliyun_sync.py：校验云端文件夹命名、算本地落盘用的分类目录
@@ -39,7 +47,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-SESSION_FOLDER_DEVICES = ("m3e", "air2s", "air3s", "mini4pro", "mini3pro", "mavic4pro", "mini5pro")
+SESSION_FOLDER_DEVICES = ("m3e", "air2", "air2s", "air3", "air3s", "mini4pro", "mini3pro", "mavic4pro", "mini5pro")
 SESSION_FOLDER_RE = re.compile(
     r"^(?P<city>[a-z]+)_(?P<site>[a-z0-9]+)_"
     r"(?P<drone>" + "|".join(SESSION_FOLDER_DEVICES) + r")_"
