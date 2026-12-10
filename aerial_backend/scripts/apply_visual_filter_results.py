@@ -341,9 +341,13 @@ async def main(results_dir: str, apply: bool) -> None:
         drift_rows.sort(key=lambda row: row[0], reverse=True)
         print("\n流失占比从高到低(只列有变动的location，含残留)：")
         for ratio, site, total, moved, unstable_n, residual_n, n_new in drift_rows:
+            # 2026-12-10修：之前不管residual_n是不是0都写死"这次不会锁定"，
+            # 结果比如id39_2(residual=0)这种其实会被正常锁定的location，
+            # 预览里却显示"不会锁定"，跟真正apply时的行为对不上
+            residual_note = f"残留{residual_n}条(没分组，这次不会锁定这个location)" if residual_n else "残留0条"
             print(
                 f"    [{site}] 共{total}条，拆出{moved}条到{n_new}个新location，"
-                f"排除{unstable_n}条(visual_stable=False)，残留{residual_n}条(没分组，这次不会锁定这个location)，"
+                f"排除{unstable_n}条(visual_stable=False)，{residual_note}，"
                 f"流失占比{ratio:.0%}"
             )
         print()
