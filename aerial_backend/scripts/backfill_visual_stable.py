@@ -69,35 +69,42 @@ async def main(database_url: str, apply: bool, limit: int | None, concurrency: i
             return
 
         semaphore = asyncio.Semaphore(concurrency)
+        write_lock = asyncio.Lock()  # 同一个asyncpg连接不能并发execute，写入这步串行
         done_count = 0
+        stable_true = stable_false = still_unknown = 0
 
-        async def process(row) -> tuple:
-            nonlocal done_count
+        async def process(row) -> None:
+            # 2026-12-11改：算完立刻写库(每条自己提交)，不是全部算完再一次性
+            # 写——这个脚本要跑接近2天处理26000+条存量视频，之前"等
+            # asyncio.gather全部返回才开始写"意味着中途进程被杀(机器重启/
+            # 手动kill)就会把已经算完但还没写的全部白白扔掉，对这么长的
+            # 任务是不可接受的风险。现在每条视频独立commit(asyncpg默认
+            # autocommit)，断点续跑直接靠下次重跑时WHERE visual_stable IS
+            # NULL天然跳过已经写过的，不需要额外的进度文件。
+            nonlocal done_count, stable_true, stable_false, still_unknown
             async with semaphore:
                 result = await asyncio.to_thread(
                     compute_visual_stable, row["storage_path"], row["duration_seconds"]
                 )
-            done_count += 1
-            if done_count % PROGRESS_EVERY == 0:
-                print(f"[backfill_visual_stable] 进度 {done_count}/{total}", flush=True)
-            return row["sha256"], result
-
-        results = await asyncio.gather(*(process(r) for r in rows))
-
-        stable_true = stable_false = still_unknown = 0
-        for sha256, result in results:
             if result is True:
                 stable_true += 1
             elif result is False:
                 stable_false += 1
             else:
-                still_unknown += 1
-                continue  # None不写库，跟is_stable解析不出轨迹时一样保持NULL
+                still_unknown += 1  # None不写库，跟is_stable解析不出轨迹时一样保持NULL
 
-            if apply:
-                await conn.execute(
-                    "UPDATE videos SET visual_stable = $2 WHERE sha256 = $1", sha256, result
-                )
+            if apply and result is not None:
+                async with write_lock:
+                    await conn.execute(
+                        "UPDATE videos SET visual_stable = $2 WHERE sha256 = $1",
+                        row["sha256"], result,
+                    )
+
+            done_count += 1
+            if done_count % PROGRESS_EVERY == 0:
+                print(f"[backfill_visual_stable] 进度 {done_count}/{total}", flush=True)
+
+        await asyncio.gather(*(process(r) for r in rows))
 
         print(
             f"\n完成: 共{total}条，{'已更新' if apply else '将更新(dry-run)'}: "
