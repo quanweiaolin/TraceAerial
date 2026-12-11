@@ -108,6 +108,19 @@ def compare_frames(frame_a_path: str, frame_b_path: str) -> dict:
     import cv2
     import numpy as np
 
+    # 2026-12-11加：OpenCV默认会给SIFT/knnMatch这类操作自己开一套内部
+    # 多线程池(通常按核数来，这台生产机80核)，而这个函数本身已经是被
+    # scripts/visual_filter_ads_locations.py用asyncio.to_thread并发跑的
+    # (--concurrency控制并发数)——两层并发叠加，一次compare_frames调用
+    # 背后可能冒出几十个OS线程，不是我们以为的"一个"。2026-12-11凌晨
+    # 生产端实测：一个视觉过滤批量跑了几小时后，线程数涨到300+(其中100+
+    # 同时处于可运行状态抢CPU)，把真正的计算活活饿死——表现成进程还活着、
+    # CPU还在涨，但好几个小时一个新location都算不出来。setNumThreads(1)
+    # 让这个调用只用自己所在的那一个线程，不再自己另开线程池，--concurrency
+    # 这个数字才是"真的只有这么多个并发SIFT调用"，不会被OpenCV自己的
+    # 并行化放大。每次调用都设一次，开销可以忽略(就是设个内部标志位)。
+    cv2.setNumThreads(1)
+
     img_a = cv2.imread(frame_a_path, cv2.IMREAD_GRAYSCALE)
     img_b = cv2.imread(frame_b_path, cv2.IMREAD_GRAYSCALE)
     if img_a is None or img_b is None:
