@@ -138,6 +138,37 @@ def extract_frame_at(video_path: str, timestamp_seconds: float, output_path: str
 
 _SELF_CHECK_POSITIONS = ("first", "middle", "last")
 
+# 2026-12-11加：compare_frames本身没有超时保护(SIFT detectAndCompute/
+# knnMatch是纯CPU调用，Python没有安全的办法强行打断一个正在跑C扩展代码
+# 的线程)——backfill_visual_stable.py真实跑存量数据时，40条测试样本里
+# 有3条在40个并发槛位里挂了20多分钟纯CPU占用都没出结果(跟compute_
+# visual_stable自己1小时内处理完其余37条比，明显是个别图片触发了SIFT
+# 的病态情况，不是正常速度)——跟2026-12-10/11那次"真实生产事故"同一类
+# 风险，当时的教训是：超时和"真的比对不一致"必须分开处理，不能让一次
+# 异常慢的比对占死一个并发槛位不放。这里用一个独立的单线程池给每次
+# compare_frames调用包一层硬超时，超时就当成"没法判断"(None)，不是
+# "确认不一致"(False)——保守方向跟is_stable解析不出轨迹时的None一致。
+_COMPARE_TIMEOUT_SECONDS = 180.0
+
+
+def _compare_frames_with_timeout(frame_a_path: str, frame_b_path: str) -> dict:
+    """compare_frames包一层硬超时，用法跟原来visual_filter_ads_locations.py
+    (已废弃)里的_compare_frames_with_timeout同一个道理，只是这里是sync
+    函数(compute_visual_stable两个调用方——入库路径的extract_new_video_
+    fields和backfill脚本——都是sync上下文，不能用asyncio.wait_for)，
+    改用concurrent.futures的单线程池+future.result(timeout=...)实现同样
+    效果：超时之后调用方不再傻等，但没法真的强行杀掉卡住的那个OS线程，
+    会变成"泄漏"的线程继续占一点CPU直到整个进程退出——这是能做到的最好
+    权衡，跟原来async版本的取舍一致。"""
+    import concurrent.futures
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(compare_frames, frame_a_path, frame_b_path)
+        try:
+            return future.result(timeout=_COMPARE_TIMEOUT_SECONDS)
+        except concurrent.futures.TimeoutError:
+            return dict(_NO_HOMOGRAPHY_RESULT)
+
 
 def compute_visual_stable(video_path: str, duration_seconds: float | None) -> bool | None:
     """跟`is_stable`同一类"排除废片"检查，不同维度：这条视频自己拍摄内容
@@ -178,7 +209,7 @@ def compute_visual_stable(video_path: str, duration_seconds: float | None) -> bo
             frames[position] = frame_path
 
         for pos_a, pos_b in combinations(_SELF_CHECK_POSITIONS, 2):
-            result = compare_frames(frames[pos_a], frames[pos_b])
+            result = _compare_frames_with_timeout(frames[pos_a], frames[pos_b])
             if result["inconclusive"]:
                 return None
             if not result["auto_accepted"]:
