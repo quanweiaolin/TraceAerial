@@ -159,15 +159,26 @@ def _compare_frames_with_timeout(frame_a_path: str, frame_b_path: str) -> dict:
     改用concurrent.futures的单线程池+future.result(timeout=...)实现同样
     效果：超时之后调用方不再傻等，但没法真的强行杀掉卡住的那个OS线程，
     会变成"泄漏"的线程继续占一点CPU直到整个进程退出——这是能做到的最好
-    权衡，跟原来async版本的取舍一致。"""
+    权衡，跟原来async版本的取舍一致。
+
+    2026-12-11真实跑backfill_visual_stable.py测试时暴露一个bug：第一版
+    用`with ThreadPoolExecutor(...) as executor`，`with`退出时默认
+    shutdown(wait=True)会傻等那个已经判定超时、放弃等待的线程真的跑完——
+    等于完全抵消了上面future.result(timeout=...)的效果(实测：所谓的
+    "180秒超时"实际卡了30多分钟都没返回，跟没加超时之前一样)。改成不用
+    `with`，超时分支显式shutdown(wait=False)——不等，立刻把控制权还给
+    调用方，泄漏线程留给自己在后台跑完(或者跑到进程退出)，这才是真的
+    "调用方不再傻等"。"""
     import concurrent.futures
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-        future = executor.submit(compare_frames, frame_a_path, frame_b_path)
-        try:
-            return future.result(timeout=_COMPARE_TIMEOUT_SECONDS)
-        except concurrent.futures.TimeoutError:
-            return dict(_NO_HOMOGRAPHY_RESULT)
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(compare_frames, frame_a_path, frame_b_path)
+    try:
+        result = future.result(timeout=_COMPARE_TIMEOUT_SECONDS)
+    except concurrent.futures.TimeoutError:
+        result = dict(_NO_HOMOGRAPHY_RESULT)
+    executor.shutdown(wait=False)
+    return result
 
 
 def compute_visual_stable(video_path: str, duration_seconds: float | None) -> bool | None:
