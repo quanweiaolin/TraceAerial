@@ -275,7 +275,18 @@ def compare_frames(frame_a_path: str, frame_b_path: str) -> dict:
     if desc_a is None or desc_b is None or len(kp_a) < 2 or len(kp_b) < 2:
         return dict(_NO_HOMOGRAPHY_RESULT)
 
-    matcher = cv2.BFMatcher(cv2.NORM_L2)
+    # 2026-12-11改：BFMatcher(暴力匹配，O(n*m))在无人机航拍这种特征点
+    # 密集的场景下实测单次比对能跑到5分钟+(一对关键点数两三万的图，零
+    # 并发干扰的隔离测试里first-middle这一对就跑了334秒)——compare_frames
+    # 现在唯一的真实调用方是compute_visual_stable(原本的人工复核视觉校验
+    # 调用方location_review_web今晚已经整体删除)，换成FLANN近似最近邻
+    # 匹配(SIFT场景下加速暴力匹配的标准做法，不是魔改算法)可以把这类
+    # 密集场景的匹配耗时降一个量级，RANSAC+现有内点数/内点率阈值完全
+    # 不变，只是找"好的匹配对"这一步换了实现，不改变比对的判定标准。
+    matcher = cv2.FlannBasedMatcher(
+        {"algorithm": 1, "trees": 5},  # FLANN_INDEX_KDTREE，SIFT(浮点描述子)标准配置
+        {"checks": 50},
+    )
     try:
         knn_matches = matcher.knnMatch(desc_b, desc_a, k=2)
     except cv2.error:
