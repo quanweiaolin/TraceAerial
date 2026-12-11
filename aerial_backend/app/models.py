@@ -114,12 +114,6 @@ class Video(Base):
     # (extract_new_video_fields)，没测过的老视频仍是NULL(未知，不是True，
     # 需要跑backfill_visual_stable.py补)。
     visual_stable: Mapped[bool | None] = mapped_column(Boolean)
-    # 2026-12-10加，2026-12-11废弃：原本给"视觉锚点已选定、location_id
-    # 锁死不让跨视频比对再改"这套机制用(scripts/apply_visual_filter_
-    # results.py)。2026-12-11确认location_id只按GPS+高度聚类，没有锚点/
-    # 锁定这个概念了，这个字段不再被任何代码写入/读取——保留字段和已有
-    # 数据，不主动删列，只是不再有新代码路径使用它。
-    location_id_definite: Mapped[bool] = mapped_column(Boolean, default=False)
     # 同一个storage_path上的视频被重新编码(比如瘦身转码)会产生新sha256；
     # 这个自引用字段指回被替代的旧sha256，旧记录靠deleted_at软删除下线，
     # 保留血缘方便追溯"这个位置的视频历史上有过哪些版本"。见scanner.py处理逻辑。
@@ -161,24 +155,11 @@ class Location(Base):
     location_group_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("location_groups.id")
     )
-    # 这个location目前用哪张截图代表它，供以后的视频跟它做视觉比对——
-    # 2026-12-10下线location_review_web/这套人工复核流程后，没有代码再
-    # 写这个字段了，字段和历史数据保留，不删
-    representative_frame_path: Mapped[str | None] = mapped_column(Text)
-    # 这个location目前用哪条视频代表它，供以后视频级别的GPS/画面比对参考；
-    # 同上，写入逻辑(原location_review.py的apply_human_decision)已经
-    # 下线，字段和历史数据保留
-    representative_video_sha256: Mapped[bytes | None] = mapped_column(
-        LargeBinary(32), ForeignKey("videos.sha256")
-    )
-    # 2026-12-09加：这个location的锚点视频首/中/尾三帧缓存路径，专门给
-    # 自动视觉一致性检查(scripts/visual_filter_ads_locations.py，以后
-    # 可能接入实时入库流程)用——跟上面representative_frame_path(人工
-    # 复核页面展示用的单张图)是两个不同用途，故意不复用同一个字段。
-    # 形状: {"first": path, "middle": path, "last": path}。路径目前存在
-    # 本地盘/mnt/Expansion2/location_representative_frames/(临时，等跟
-    # NAS管理同学对齐后会统一挪到NAS盘，到时候只改路径前缀)。
-    representative_frames: Mapped[dict | None] = mapped_column(JSONB)
+    # 2026-12-11删：representative_frame_path/representative_video_sha256/
+    # representative_frames三个字段(人工复核展示图+视觉过滤锚点缓存)已经
+    # 没有任何代码读写——location_review_web和锚点锁定(scripts/visual_
+    # filter_ads_locations.py/apply_visual_filter_results.py)两套流程都
+    # 已经下线，见drop_visual_filter_locking_columns.sql
 
 
 class PipelineStage(Base):
