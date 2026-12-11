@@ -157,6 +157,10 @@ def compute_visual_stable(video_path: str, duration_seconds: float | None) -> bo
     """
     if not duration_seconds:
         return None
+    # DB读出来的duration_seconds是decimal.Decimal(列是NUMERIC)，ffprobe
+    # 现算的是float——这两种调用方都会传进来，这里统一转一次，不然
+    # Decimal跟下面的float(1.0)做减法会直接抛TypeError
+    duration_seconds = float(duration_seconds)
 
     timestamps = {
         "first": 0.0,
