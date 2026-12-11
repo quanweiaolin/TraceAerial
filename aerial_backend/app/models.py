@@ -104,20 +104,21 @@ class Video(Base):
     # scanner.py run_scan里existing视频分支那段。GPS解析成功后这个值
     # 不再被读取，不需要清零。
     srt_retry_count: Mapped[int] = mapped_column(Integer, default=0)
-    # 2026-12-09加：跟is_stable同一类概念，不同维度——这条视频自己的首/
-    # 中/尾三帧互相SIFT+RANSAC比对对不对得上(见scripts/visual_filter_
-    # ads_locations.py)。对不上说明这条视频拍摄内容本身不连贯(比如中途
-    # 大幅转向/变焦)，不该被当成"代表一个单一地点"的可靠样本，不参与
-    # 视觉聚类——只有被当作候选锚点实际测过的视频才有值，大多数视频还
-    # 没测过是NULL(未知，不是True)
+    # 2026-12-09加，2026-12-11改语义：跟is_stable同一类"排除废片"检查，
+    # 不同维度——这条视频自己的首/中/尾三帧互相SIFT+RANSAC比对对不对得上
+    # (见app/services/location_visual_match.py的compute_visual_stable)。
+    # 对不上说明这条视频拍摄内容本身不连贯(比如中途大幅转向/变焦/飞去了
+    # 别的地方)，整条排除出聚类(location_id保持/设空，见scanner.py的
+    # _assign_city_site)——只排除，不参与、不触发任何跨视频视觉分组。
+    # 2026-12-11之前这里只给"候选锚点"测，现在改成每条视频入库时都测
+    # (extract_new_video_fields)，没测过的老视频仍是NULL(未知，不是True，
+    # 需要跑backfill_visual_stable.py补)。
     visual_stable: Mapped[bool | None] = mapped_column(Boolean)
-    # 2026-12-10加：这条视频在当前location_id下的归属是否已经被
-    # scripts/apply_visual_filter_results.py视觉确认、定案——True之后，
-    # 任何批量重跑(scripts/visual_filter_ads_locations.py)或者以后的
-    # 补漏扫描都不该再碰它(不重新判定、不挪走)，只有还没定案的(False，
-    # 默认值，包括还没走过这套视觉校验的老视频、和新进来还没检查的视频)
-    # 才会被当作"待处理"。残留(游离但没法分组)、排除出聚类
-    # (visual_stable=False)的视频也不会被标True，因为归属还没有定论。
+    # 2026-12-10加，2026-12-11废弃：原本给"视觉锚点已选定、location_id
+    # 锁死不让跨视频比对再改"这套机制用(scripts/apply_visual_filter_
+    # results.py)。2026-12-11确认location_id只按GPS+高度聚类，没有锚点/
+    # 锁定这个概念了，这个字段不再被任何代码写入/读取——保留字段和已有
+    # 数据，不主动删列，只是不再有新代码路径使用它。
     location_id_definite: Mapped[bool] = mapped_column(Boolean, default=False)
     # 同一个storage_path上的视频被重新编码(比如瘦身转码)会产生新sha256；
     # 这个自引用字段指回被替代的旧sha256，旧记录靠deleted_at软删除下线，

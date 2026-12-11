@@ -15,6 +15,9 @@ compare_frames对任何中间步骤失败(读图失败/特征点不够/单应矩
 from __future__ import annotations
 
 import subprocess
+import tempfile
+import time
+from itertools import combinations
 from pathlib import Path
 
 # cv2/numpy只在compare_frames内部用到，故意不放在模块顶层导入(Finding
@@ -37,6 +40,15 @@ _KNN_RATIO_THRESHOLD = 0.8
 # 一致(内点数≥12 且 内点率≥0.35)，逻辑在这里单独写一遍，不import那个文件。
 _MIN_INLIERS = 12
 _MIN_INLIER_RATIO = 0.35
+
+# 2026-12-11加：给compute_visual_stable抽首/中/尾帧用——NAS网络抖动会让
+# 单次ffmpeg调用偶尔失败/产出截断的坏图，这里跟scripts/visual_filter_
+# ads_locations.py(现在已废弃)的extract_frame_at同一个重试策略，这个
+# 检查现在要跑在正常入库路径(scanner.py)上，不能因为一次网络抖动就把
+# 一条好视频误判成"没法判断"而放行(保守方向应该是"没法判断就不排除"，
+# 不该因为重试不够而频繁触发这个保守分支)。
+_EXTRACT_RETRIES = 3
+_RETRY_BACKOFF_SECONDS = 2.0
 
 _NO_HOMOGRAPHY_RESULT = {
     "matched": False,
@@ -83,6 +95,91 @@ def extract_frame(video_path: str, output_path: str) -> None:
 
     if not Path(output_path).is_file():
         raise ValueError(f"截图提取失败: {proc.stderr}")
+
+
+def _is_valid_image(path: str) -> bool:
+    """只看文件存在、非空不够——NAS网络抖动可能生成一个"看起来存在"但内容
+    被截断/损坏的文件。这里用cv2真的解码一遍，解不出来就算无效，逼着
+    调用方重试，而不是把一张坏图喂给后面的SIFT比对(SIFT对坏图通常是
+    直接找不到关键点，容易被误判成"真的对不上"而不是"图本身就有问题")。"""
+    import cv2
+
+    if not Path(path).is_file() or Path(path).stat().st_size == 0:
+        return False
+    img = cv2.imread(path)
+    return img is not None
+
+
+def extract_frame_at(video_path: str, timestamp_seconds: float, output_path: str) -> None:
+    """跟extract_frame同一个ffmpeg惯例，区别是可以指定任意时间点(不是只
+    截第一帧)，给compute_visual_stable抽首/中/尾帧用。带重试(NAS短暂
+    抖动/短线导致单次ffmpeg失败或产出截断坏图，不该当成"这一帧真的有
+    问题"，多试几次更稳)。"""
+    last_error: str | None = None
+    for attempt in range(1, _EXTRACT_RETRIES + 1):
+        try:
+            proc = subprocess.run(
+                [
+                    "ffmpeg", "-y", "-ss", str(max(timestamp_seconds, 0.0)),
+                    "-i", str(video_path), "-vframes", "1", "-q:v", "2", str(output_path),
+                ],
+                capture_output=True, text=True, timeout=30,
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
+            last_error = str(exc)
+        else:
+            if proc.returncode == 0 and _is_valid_image(output_path):
+                return
+            last_error = proc.stderr or "ffmpeg返回非0或产出的图片解不出来(可能是截断的坏图)"
+        if attempt < _EXTRACT_RETRIES:
+            time.sleep(_RETRY_BACKOFF_SECONDS)
+    raise ValueError(f"截图提取失败(重试{_EXTRACT_RETRIES}次仍失败): {last_error}")
+
+
+_SELF_CHECK_POSITIONS = ("first", "middle", "last")
+
+
+def compute_visual_stable(video_path: str, duration_seconds: float | None) -> bool | None:
+    """跟`is_stable`同一类"排除废片"检查，不同维度：这条视频自己拍摄内容
+    首/中/尾三帧互相是否连贯(镜头有没有中途剧烈抖动/转向/飞去别的地方)，
+    不跟任何其他视频比较、不参与跨视频分组。
+
+    2026-12-11确认的架构：location_id只按GPS+高度聚类决定，视觉比对
+    不再新建/拆分location(那套递归跨视频比对机制已经废弃)——这个函数
+    是视觉检查的全部，只用来判断"这条视频该不该整条排除出聚类"，跟
+    `is_stable`在scanner.py的_assign_city_site里并列检查。
+
+    返回True(首/中/尾互相都一致)/False(确认了至少一对不一致，整条
+    排除出聚类，跟is_stable=False同等地位)/None(没法判断——没有
+    duration、抽帧失败、或者比对本身inconclusive，比如纯水面/天空/
+    黑屏这种特征点天然就少的画面；跟is_stable解析不出轨迹时是None
+    同一个约定，保守方向是"不确定就不排除"，不是"不确定就当成False"）。
+    """
+    if not duration_seconds:
+        return None
+
+    timestamps = {
+        "first": 0.0,
+        "middle": duration_seconds / 2,
+        "last": max(duration_seconds - 1.0, 0.0),
+    }
+    with tempfile.TemporaryDirectory(prefix="visual_stable_") as tmpdir:
+        frames: dict[str, str] = {}
+        for position in _SELF_CHECK_POSITIONS:
+            frame_path = str(Path(tmpdir) / f"{position}.jpg")
+            try:
+                extract_frame_at(video_path, timestamps[position], frame_path)
+            except ValueError:
+                return None
+            frames[position] = frame_path
+
+        for pos_a, pos_b in combinations(_SELF_CHECK_POSITIONS, 2):
+            result = compare_frames(frames[pos_a], frames[pos_b])
+            if result["inconclusive"]:
+                return None
+            if not result["auto_accepted"]:
+                return False
+        return True
 
 
 def _auto_accept(inliers: int, inlier_ratio: float) -> bool:

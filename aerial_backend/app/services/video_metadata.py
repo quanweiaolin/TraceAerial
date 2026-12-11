@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from app.services.geo import trajectory_diameter_meters
+from app.services.location_visual_match import compute_visual_stable
 
 
 def probe_video(path: str | Path) -> dict:
@@ -176,6 +177,11 @@ def extract_new_video_fields(path: str | Path, max_drift_meters: float = 30.0) -
         "fps": meta["fps"],
         "codec": meta["codec"],
         "collected_at": collected_at,
+        # 2026-12-11加：跟is_stable同一类"排除废片"检查，不同维度(镜头
+        # 自身首/中/尾是否连贯，不跟其他视频比较)——入库时就算好，跟
+        # is_stable一样是scanner.py的_assign_city_site排除聚类的依据，
+        # 不是聚类那一刻现算。见location_visual_match.compute_visual_stable。
+        "visual_stable": compute_visual_stable(str(path), meta["duration_seconds"]),
         **extract_srt_fields(path, max_drift_meters),
     }
 

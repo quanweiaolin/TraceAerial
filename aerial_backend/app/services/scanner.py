@@ -129,16 +129,25 @@ async def _assign_city_site(
     自己写的site分段同名——物理聚类应该只看GPS位置，跟飞手文件夹怎么
     命名无关，site分段只用来给"新建的地址"取名字前缀。
 
-    没有GPS坐标(collect_lon/lat为空)、或者自身飞行不稳定(is_stable为
-    False，SRT轨迹本身跨度太大、单点GPS不代表真实拍摄位置)的视频不参与
-    聚类，video.location_id保持NULL；地址一旦分配不会再改(调用方保证
-    video是刚入库、location_id还是空的新记录，不会对已有地址的视频重新
-    判定)。"""
+    没有GPS坐标(collect_lon/lat为空)、自身飞行不稳定(is_stable为False，
+    SRT轨迹本身跨度太大、单点GPS不代表真实拍摄位置)、或者镜头自己拍摄
+    内容不连贯(visual_stable为False，2026-12-11加，见location_visual_
+    match.compute_visual_stable)的视频不参与聚类，video.location_id
+    保持NULL；地址一旦分配不会再改(调用方保证video是刚入库、location_id
+    还是空的新记录，不会对已有地址的视频重新判定)。
+
+    2026-12-11确认：视觉比对只做这一层"排除废片"的前置判断，不再做任何
+    跨视频SIFT分组/拆分location——之前scripts/visual_filter_ads_
+    locations.py那套"挑锚点、跟同GPS簇其他视频比、对不上就递归拆出新
+    location"的机制已经废弃(实测发现它连同一天拍的视频都会被拆到两个
+    不同的组里，结果不直觉也不可靠，详见2026-12-11的讨论)。"""
     if video.location_confirmed:
         return
     if video.collect_lon is None or video.collect_lat is None:
         return
     if video.is_stable is False:
+        return
+    if video.visual_stable is False:
         return
     height = video.srt_height if video.srt_height is not None else float(video.flight_height)
 
