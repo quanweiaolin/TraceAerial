@@ -25,11 +25,24 @@ SEED_COMMIT_BATCH_SIZE = 500
 async def backfill_video_metadata(session: AsyncSession, only_missing: bool = True) -> dict:
     """
     only_missing=True(默认): 只处理 duration_seconds / collect_lon / collect_lat /
-        is_stable 缺失的行，跑第二次是幂等的(已经补上的行不会重复处理)。collect_lon/lat
-        缺失也要重新跑一遍的原因：扫盘时如果视频文件已经复制完但同名.srt还没
-        复制完(拷贝顺序不一定同步)，当时会判定"没有srt"，GPS永远缺失——这个
-        函数重新跑一遍能捕捉到"当时没有、现在已经有了"的srt文件。is_stable是
-        2026-10-29新加的列，历史视频这一列普遍是NULL，自然会被这个条件捞到。
+        is_stable / visual_stable 缺失的行，跑第二次是幂等的(已经补上的行不会
+        重复处理)。collect_lon/lat缺失也要重新跑一遍的原因：扫盘时如果视频文件
+        已经复制完但同名.srt还没复制完(拷贝顺序不一定同步)，当时会判定"没有
+        srt"，GPS永远缺失——这个函数重新跑一遍能捕捉到"当时没有、现在已经
+        有了"的srt文件。is_stable是2026-10-29新加的列，历史视频这一列普遍是
+        NULL，自然会被这个条件捞到。
+    2026-12-11加visual_stable：跟is_stable同一类"排除废片"检查，不同维度(见
+        app/services/location_visual_match.compute_visual_stable)——新入库
+        视频在scanner.py走extract_new_video_fields时已经顺带算过，但SIFT
+        比对偶尔会因为比对本身耗时过长触发超时(目前180秒)而没算出来(None，
+        不是False)，这个函数每天定时跑一遍(见app/main.py的
+        scheduled_metadata_backfill)天然就是重试机制——不需要额外写
+        retry_count之类的字段，没算出来的下次扫到还是None，会一直被这个
+        条件捞到，直到哪次机器没那么忙算出来为止。历史存量视频(2026-12-11
+        之前入库的，有26000+条)数据量太大不适合塞进这个每天跑的轻量级
+        函数，走一次性的scripts/backfill_visual_stable.py(带并发，专门
+        处理这种大批量场景)分开处理，不冲突——两边查询条件都是"visual_
+        stable IS NULL"，谁先算出来都行，互不干扰。
     only_missing=False: 对所有视频强制重新提取一遍(比如提取逻辑升级后想全量刷新)。
 
     文件在storage_path对应位置已经找不到时跳过并计数，不中断整体回填。
@@ -42,6 +55,7 @@ async def backfill_video_metadata(session: AsyncSession, only_missing: bool = Tr
                 Video.collect_lon.is_(None),
                 Video.collect_lat.is_(None),
                 Video.is_stable.is_(None),
+                Video.visual_stable.is_(None),
             )
         )
     result = await session.execute(stmt)
