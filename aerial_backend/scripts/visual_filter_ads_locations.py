@@ -684,12 +684,22 @@ async def main(concurrency: int, scope: str, output_dir: str | None, location_id
         # 留给以后任务3做；但"有没法确认的"这件事本身不该被悄悄吞掉，
         # 至少要让人知道哪些视频需要人工看一眼
         if inconclusive_log:
+            # 2026-12-10修：真实事故——这条飞书发送本身超时(httpx.ConnectTimeout，
+            # 生产机到飞书webhook的网络偶尔不通)，而这个await没有被任何try/except
+            # 保护，异常从asyncio.gather一路冒泡、把整个跑了几个小时的计算进程
+            # 直接带崩——更糟的是进程没有干净退出，残留的"泄漏"超时线程(见
+            # _compare_frames_with_timeout的说明)继续占着CPU，看起来像还活着
+            # 但其实一个新location都不会再算了。这条提醒失败不该搭上整条
+            # 计算流水线和这个location已经算好的结果，单独兜底、失败只打印。
             detail = "、".join(f"{v.sha256.hex()[:10]}({reason})" for v, reason in inconclusive_log)
-            await send_feishu_message(
-                f"{PREFIX_LOCATION_CLUSTERING} {loc.site} 下{len(inconclusive_log)}条视频"
-                f"SIFT比对/抽帧没法确认(超时或NAS抖动，不代表真的不一致)，建议人工看一眼："
-                f"{detail}"
-            )
+            try:
+                await send_feishu_message(
+                    f"{PREFIX_LOCATION_CLUSTERING} {loc.site} 下{len(inconclusive_log)}条视频"
+                    f"SIFT比对/抽帧没法确认(超时或NAS抖动，不代表真的不一致)，建议人工看一眼："
+                    f"{detail}"
+                )
+            except Exception as feishu_exc:
+                print(f"    ⚠️ [{loc.site}] 飞书提醒发送失败(不影响这个location的计算结果): {feishu_exc!r}", flush=True)
 
         await _write_entry({
             "original_location_id": loc.id,
