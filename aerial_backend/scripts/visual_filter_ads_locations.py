@@ -16,14 +16,21 @@
 
 所以改成递归处理一个"待分组池"：
 1. 按视频时长从长到短排序，依次尝试候选锚点。
-2. 候选锚点的首/中/尾三帧先互相两两自检(同一套compare_frames+auto_accepted
-   阈值)——三帧互相对不上，判定`Video.visual_stable=False`，这条视频
-   自己拍摄内容就不连贯(可能中途大幅转向/变焦/飞去了别的地方)，跟
-   `is_stable=False`(GPS轨迹不稳)是同一类问题、不同维度，2026-12-09
-   跟人确认整条排除出聚类，不会再被拿去跟任何锚点比对，`location_id`
-   最后会设回空(main()里统一处理)。自检通过的则`visual_stable=True`。
-3. 自检通过的锚点，拿去跟池子里其余每条视频的首/中/尾三帧分别比(不是
-   两两全比，O(n)不是O(n²))，3帧里任意1帧对不上就不算同组。
+2. 候选锚点抽首/中/尾三帧，先自检首尾2帧是否一致(同一套compare_frames+
+   auto_accepted阈值，2026-12-11根人确认从"三帧互相两两比"砍成"只比
+   首尾2帧"，中间帧没带来额外信心，只拖慢速度)——首尾对不上，判定
+   `Video.visual_stable=False`，这条视频自己拍摄内容就不连贯(可能中途
+   大幅转向/变焦/飞去了别的地方)，跟`is_stable=False`(GPS轨迹不稳)是
+   同一类问题、不同维度，2026-12-09跟人确认整条排除出聚类，不会再被拿去
+   跟任何锚点比对，`location_id`最后会设回空(main()里统一处理)。自检
+   通过的则`visual_stable=True`。锚点三帧仍然全部保留，最终选中的锚点
+   会把三帧都存进representative_frames给人工复核看。
+3. 自检通过的锚点，拿去跟池子里其余每条视频比——2026-12-11根人确认从
+   "首/中/尾三帧分别比、任意1帧不匹配就不算同组"砍成"只比首帧"：判断
+   "是不是同一个位置"首帧对齐基本就够，member视频数量是真正的大头(一个
+   location动辄几十几百条)，这里是提速的主要来源；member现在也只抽首帧
+   (不再抽中/尾帧，见extract_first_frame)，不只是比对次数变少，连抽帧
+   这步本身也少了2/3的ffmpeg调用。
 4. 跟锚点同组的这批，如果这是第一轮，直接留在原location不动；第二轮
    及以后每一组都新建一个location。
 5. 没跟上锚点的那批("游离池")，只要还有≥2条，回到第1步重新找锚点、
@@ -106,8 +113,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from itertools import combinations  # noqa: E402
 
 from sqlalchemy import select, true  # noqa: E402
 
@@ -203,6 +208,27 @@ def extract_three_frames(video_path: str, frames_dir: str, tag: str) -> dict[str
     return frames if len(frames) == 3 else None
 
 
+def extract_first_frame(video_path: str, frames_dir: str, tag: str) -> dict[str, str] | None:
+    """2026-12-11加：跟人确认，判断"是否同一个位置"只看首帧对不对齐就够，
+    不用再抽中/尾帧跟锚点比——member视频数量是真正的大头(一个location
+    动辄几十几百条)，之前每条都抽3帧+比3次，这里砍成抽1帧+比1次，是这次
+    提速的主要来源(之前跑了大半夜还没跑完非ADS这批，核心瓶颈就是这个)。
+    只给"跟锚点比对"这一步用；候选锚点自己的自检(frames_self_consistent)
+    和最终选中的锚点仍然用extract_three_frames，因为(a)自检这次改成只
+    比首尾2帧，还是需要首尾两帧；(b)选中的锚点三帧要存进representative_
+    frames给人工复核看，不能只有首帧。"""
+    duration = probe_video(video_path)["duration_seconds"]
+    if not duration:
+        return None
+    frame_path = str(Path(frames_dir) / f"{tag}_first.jpg")
+    try:
+        extract_frame_at(video_path, 0.0, frame_path)
+    except ValueError as exc:
+        print(f"      [警告] {tag}_first 抽帧失败: {exc}", flush=True)
+        return None
+    return {"first": frame_path}
+
+
 def _cleanup_frames(frames: dict[str, str] | None) -> None:
     """2026-12-10加：跟人确认过，候选锚点(没选上的)和被比对的成员视频，
     它们的帧用完就删，不长期留着——只有最终选中的锚点帧要活到写进
@@ -272,30 +298,36 @@ _RESULT_INCONCLUSIVE = "inconclusive"
 
 
 async def frames_self_consistent(frames: dict[str, str]) -> str:
-    """锚点自检：首/中/尾三帧互相两两比。返回三态：ok_true(全部一致)、
-    ok_false(确认了至少一对不一致，不是超时/没法比较)、inconclusive
-    (超时，或者SIFT根本没法完成比对——比如纯水面/天空/黑屏这种特征点
-    天然就少的画面，2026-12-10修复：这类情况之前跟"真的确认不一致"用
-    同一个auto_accepted=False，混为一谈，是跟超时那次事故同一类问题)。"""
-    for pos_a, pos_b in combinations(_FRAME_POSITIONS, 2):
-        verdict = await _compare_frames_with_timeout(frames[pos_a], frames[pos_b])
-        if verdict.get("timed_out") or verdict.get("inconclusive"):
-            return _RESULT_INCONCLUSIVE
-        if not verdict["auto_accepted"]:
-            return _RESULT_OK_FALSE
+    """锚点自检：2026-12-11根人确认改成只比首尾2帧(原来是首/中/尾三帧
+    互相两两比，3次比对)——中间帧没带来额外信心，只拖慢速度，首尾对得上
+    基本就能说明这条视频整个拍摄过程没有剧烈跳变/转场/飞去别的地方。
+    返回三态：ok_true(一致)、ok_false(确认了不一致，不是超时/没法比较)、
+    inconclusive(超时，或者SIFT根本没法完成比对——比如纯水面/天空/黑屏
+    这种特征点天然就少的画面，2026-12-10修复：这类情况之前跟"真的确认
+    不一致"用同一个auto_accepted=False，混为一谈，是跟超时那次事故同一类
+    问题)。"""
+    verdict = await _compare_frames_with_timeout(frames["first"], frames["last"])
+    if verdict.get("timed_out") or verdict.get("inconclusive"):
+        return _RESULT_INCONCLUSIVE
+    if not verdict["auto_accepted"]:
+        return _RESULT_OK_FALSE
     return _RESULT_OK_TRUE
 
 
 async def matches_anchor(anchor_frames: dict[str, str], video_frames: dict[str, str]) -> tuple[str, str]:
-    """返回(三态结果, 原因文字)——同frames_self_consistent的三态约定。"""
-    for position in _FRAME_POSITIONS:
-        verdict = await _compare_frames_with_timeout(anchor_frames[position], video_frames[position])
-        if verdict.get("timed_out"):
-            return _RESULT_INCONCLUSIVE, f"{position}帧比对超时"
-        if verdict.get("inconclusive"):
-            return _RESULT_INCONCLUSIVE, f"{position}帧没法完成比对(特征点不够，不代表真的不一致)"
-        if not verdict["auto_accepted"]:
-            return _RESULT_OK_FALSE, f"{position}帧不匹配: {verdict['auto_reason']}"
+    """返回(三态结果, 原因文字)——2026-12-11根人确认改成只比首帧(原来是
+    首/中/尾三帧全比，任意1帧不匹配就算不同组)：判断"是不是同一个位置"
+    首帧对齐基本就够，member视频数量是真正的大头，三帧全比太慢。
+    video_frames现在只有"first"这一个key(见extract_first_frame)，
+    anchor_frames仍然是三帧全的dict(锚点要存三帧给人工复核)，这里只取
+    它的"first"。三态约定同frames_self_consistent。"""
+    verdict = await _compare_frames_with_timeout(anchor_frames["first"], video_frames["first"])
+    if verdict.get("timed_out"):
+        return _RESULT_INCONCLUSIVE, "首帧比对超时"
+    if verdict.get("inconclusive"):
+        return _RESULT_INCONCLUSIVE, "首帧没法完成比对(特征点不够，不代表真的不一致)"
+    if not verdict["auto_accepted"]:
+        return _RESULT_OK_FALSE, f"首帧不匹配: {verdict['auto_reason']}"
     return _RESULT_OK_TRUE, ""
 
 
@@ -318,12 +350,13 @@ async def _extract_and_match(
     tag: str,
     semaphore: asyncio.Semaphore,
 ) -> tuple[Video, str]:
-    """并发worker：抽一条视频的三帧、跟锚点比，丢进asyncio.to_thread里跑
-    (ffmpeg子进程+cv2解码+SIFT都是阻塞调用，不占事件循环)，外层
-    semaphore控制同时跑多少个，避免NAS/CPU被瞬间打满。返回三态结果
-    (同matches_anchor的约定)，抽帧失败也算inconclusive，不是"确认不匹配"。"""
+    """并发worker：抽一条视频的首帧、跟锚点首帧比(2026-12-11改成只抽1帧，
+    见extract_first_frame)，丢进asyncio.to_thread里跑(ffmpeg子进程+cv2
+    解码+SIFT都是阻塞调用，不占事件循环)，外层semaphore控制同时跑多少个，
+    避免NAS/CPU被瞬间打满。返回三态结果(同matches_anchor的约定)，抽帧
+    失败也算inconclusive，不是"确认不匹配"。"""
     async with semaphore:
-        video_frames = await asyncio.to_thread(extract_three_frames, video.storage_path, frames_dir, tag)
+        video_frames = await asyncio.to_thread(extract_first_frame, video.storage_path, frames_dir, tag)
         if video_frames is None:
             return video, _RESULT_INCONCLUSIVE
         result, _reason = await matches_anchor(anchor_frames, video_frames)
