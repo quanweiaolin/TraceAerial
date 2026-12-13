@@ -316,6 +316,27 @@ async def run_scan(session: AsyncSession, root_path: str) -> ScanJob:
             new_fields = await asyncio.to_thread(
                 extract_new_video_fields, path, settings.flight_stability_max_drift_meters
             )
+            if is_re_encode:
+                # 2026-12-13根人确认：转码(瘦身/改编码码率)只改文件本身的
+                # 技术属性，不改拍摄这件事本身——GPS/稳定性/视觉自检/地址
+                # 归属这些"描述拍摄事实"的字段必须原样继承旧记录，不能重新
+                # 算一遍。重新算有两个真实风险，不是单纯浪费计算：
+                # (1) GPS聚类"跟当前全部现有成员比距离"这套算法不是随时间
+                # 稳定的——location又多了新成员之后重新判定，完全可能跟
+                # 当年的结果不一样，导致同一个物理视频转码前后location_id
+                # 不一致；
+                # (2) collected_at如果从新文件的容器creation_time标签读，
+                # 可能被转码工具改写成转码发生的时间，而不是原始拍摄时间。
+                # 只有duration/width/height/fps/codec这几个真的描述"这个
+                # 文件本身"的技术属性才需要重新探测(这正是转码要改的东西)，
+                # new_fields里其余字段(都来自extract_new_video_fields)全部
+                # 用旧记录的值覆盖掉。
+                new_fields["collected_at"] = old_active.collected_at
+                new_fields["collect_lon"] = old_active.collect_lon
+                new_fields["collect_lat"] = old_active.collect_lat
+                new_fields["srt_height"] = old_active.srt_height
+                new_fields["is_stable"] = old_active.is_stable
+                new_fields["visual_stable"] = old_active.visual_stable
             video = Video(
                 sha256=digest,
                 sha1=sha1_digest,
@@ -325,6 +346,23 @@ async def run_scan(session: AsyncSession, root_path: str) -> ScanJob:
                 replaces_sha256=old_active.sha256 if is_re_encode else None,
                 **new_fields,
             )
+            if is_re_encode:
+                # 同样道理：device_id/collected_by/city/flight_height/
+                # location_id这些也是"描述拍摄事实"而不是"描述这个文件"，
+                # 直接继承，不重新解析文件夹命名规范、不重新跑GPS聚类——
+                # 这几行顶替了下面原本会调用的_apply_session_metadata
+                # (它内部会重新解析一遍文件夹名+重新跑_assign_city_site，
+                # 对转码场景来说这两件事都不该再做一次)。location_confirmed*
+                # 这组人工复核标记同理继承，表示"这是同一个物理位置/视频"，
+                # 不因为换了个编码就失去人工背书。
+                video.device_id = old_active.device_id
+                video.collected_by = old_active.collected_by
+                video.city = old_active.city
+                video.flight_height = old_active.flight_height
+                video.location_id = old_active.location_id
+                video.location_confirmed = old_active.location_confirmed
+                video.location_confirmed_by = old_active.location_confirmed_by
+                video.location_confirmed_at = old_active.location_confirmed_at
             try:
                 # 用SAVEPOINT包住这个INSERT：aliyun下载完成后自动触发的run_scan
                 # 和每小时一次的scheduled_scan可能并发扫到同一批刚落地的文件，
@@ -336,10 +374,13 @@ async def run_scan(session: AsyncSession, root_path: str) -> ScanJob:
                 # discovery/video/notification全部回滚)
                 async with session.begin_nested():
                     session.add(video)
-                    # storage_path里如果能解析出"飞行会话文件夹"命名规范(见
-                    # services/session_naming.py)，顺带补上device_id/collected_by；
-                    # 解析不出来就保持原样(不是所有视频都来自这套命名规范)
-                    await _apply_session_metadata(session, video, path)
+                    if not is_re_encode:
+                        # storage_path里如果能解析出"飞行会话文件夹"命名规范(见
+                        # services/session_naming.py)，顺带补上device_id/collected_by；
+                        # 解析不出来就保持原样(不是所有视频都来自这套命名规范)。
+                        # 转码场景(is_re_encode)上面已经整条继承旧记录，不再重新
+                        # 解析一遍文件夹名/重新跑_assign_city_site。
+                        await _apply_session_metadata(session, video, path)
                     await session.flush()  # 必须在这里flush，确保video先落库，
                     # 不然下面Notification.video_sha256(外键指向videos.sha256)可能
                     # 在同一次自动flush里insert顺序不对，报FK违反(见2026-09-07的事故)
