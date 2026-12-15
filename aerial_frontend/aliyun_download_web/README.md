@@ -11,9 +11,10 @@ npm install
 npm run dev
 ```
 
-默认通过`vite.config.ts`的dev proxy把`/aliyun/*`转发到`http://localhost:8000`(aerial_backend默认
-uvicorn端口)。如果后端跑在别的地址，设置环境变量`VITE_DEV_PROXY_TARGET`，或者复制`.env.example`成
-`.env.local`填`VITE_API_BASE_URL`(生产构建用这个，不走dev proxy)。
+默认通过`vite.config.ts`的dev proxy把`/aliyun/*`转发到`http://localhost:8088`——这是这台机器上
+aerial_backend固定用的端口，不要改(其余后端服务占着别的端口)。如果是在自己电脑上开发、想连生产的
+真实数据，复制`.env.example`成`.env.local`填`VITE_API_BASE_URL`成完整地址(比如生产的tailscale地址)，
+这种情况下不走dev proxy，直接请求那个地址(后端CORS已开放)。
 
 ## 依赖的后端
 
