@@ -20,6 +20,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routers import (
+    aliyun_dashboard,
     aliyun_status,
     aliyun_urgent_download,
     pipeline_artifacts,
@@ -119,6 +120,7 @@ app.add_middleware(
 app.include_router(videos.router)
 app.include_router(aliyun_status.router)
 app.include_router(aliyun_urgent_download.router)
+app.include_router(aliyun_dashboard.router)
 app.include_router(pipeline_artifacts.router)
 
 

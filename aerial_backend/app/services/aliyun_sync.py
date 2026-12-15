@@ -295,6 +295,24 @@ async def _latest_issue_event(
     return result.scalar_one_or_none()
 
 
+async def _latest_acknowledged_issue(
+    session: AsyncSession, cloud_folder_id: str, issue_type: str
+) -> AliyunSyncEvent | None:
+    """跟_latest_issue_event类似，但只要被人工忽略过(acknowledged_at不为
+    NULL)的那一条，给_handle_local_files_missing判断"这次缺的文件集合
+    是不是人已经看过、确认不用管了"用。"""
+    result = await session.execute(
+        select(AliyunSyncEvent)
+        .where(AliyunSyncEvent.cloud_folder_id == cloud_folder_id)
+        .where(AliyunSyncEvent.event_type == "issue")
+        .where(AliyunSyncEvent.issue_type == issue_type)
+        .where(AliyunSyncEvent.acknowledged_at.is_not(None))
+        .order_by(AliyunSyncEvent.created_at.desc())
+        .limit(1)
+    )
+    return result.scalar_one_or_none()
+
+
 async def _last_known_files(session: AsyncSession, cloud_folder_id: str) -> list[dict[str, Any]] | None:
     """上一次changed=True的心跳里存的完整文件列表，用于跟这次的文件列表diff。"""
     result = await session.execute(
@@ -637,6 +655,7 @@ async def _trigger_download(
         # 只会真正重试失败的那部分
         download_finished_at=download_finished_at if all_succeeded else None,
         notified_at=datetime.now(timezone.utc),
+        triggered_by="auto",
     ))
     if all_succeeded:
         await send_feishu_message(
@@ -673,9 +692,18 @@ async def _handle_reupload(
     download_finished_at = datetime.now(timezone.utc)
     _log_download_detail("完成后又有新上传，继续下载", folder_path, downloaded)
 
+    # 2026-12-15新加：ready_event.triggered_by区分这次"又有新上传"是跟在
+    # 常规稳定期流程后面，还是跟在紧急下载(urgent_download.py，本来就没
+    # 等稳定期)后面——后者直接说明当初"紧急"抓到的很可能是一份还没传完的
+    # 数据，跟前者"早就稳定很久又冒出来"性质完全不同，用单独的issue_type
+    # 区分，不跟常规那条的"宣贯"判断逻辑混在一起（历史数据没有这一列，
+    # NULL按auto处理，不升级成紧急告警）
+    is_after_urgent = ready_event.triggered_by == "urgent"
+    issue_type = "reupload_after_urgent_download" if is_after_urgent else "reupload_after_complete"
+
     session.add(AliyunSyncEvent(
         event_type="issue",
-        issue_type="reupload_after_complete",
+        issue_type=issue_type,
         cloud_folder_id=folder["cloud_folder_id"],
         cloud_folder_path=folder_path,
         videos=downloaded,
@@ -683,29 +711,38 @@ async def _handle_reupload(
         download_finished_at=download_finished_at,
         notified_at=datetime.now(timezone.utc),
     ))
-    await send_feishu_message(
-        f"{PREFIX_ALIYUN} ⚠️ 已判定完成的文件夹又有新上传：{folder_path}\n{_download_summary_line(downloaded)}"
-    )
 
-    # 2026-10-28新加：这次重新上传离"当初判定完成"已经超过稳定期阈值
-    # (settings.aliyun_stability_scans_required * 心跳间隔，眼下是5天，
-    # 跟/aliyun/folders-ready用的是同一个算法，以后改配置两边自动一起变)，
-    # 说明飞手不是"刚传完、隔几个小时又补了点"这种正常节奏，而是系统/团队
-    # 都已经把这个文件夹当成"早就完事了"很久之后又冒出来，更可能是飞手
-    # 本身操作习惯有问题，单独点名报出来，方便拿去跟具体的人宣贯
-    stable_hours = settings.aliyun_stability_scans_required * ALIYUN_SCAN_INTERVAL_HOURS
-    is_overdue = (
-        ready_event.download_finished_at is not None
-        and download_started_at - ready_event.download_finished_at > timedelta(hours=stable_hours)
-    )
-    if is_overdue:
-        session_name = folder["session_name"]
-        match = SESSION_FOLDER_RE.match(session_name)
-        uploader = match.group("person") if match else "未知"
+    if is_after_urgent:
         await send_feishu_message(
-            f"{PREFIX_ALIYUN} 📢 已判定完成上传的文件夹再次上传，"
-            f"上传者为 {uploader}，上传文件夹为 {folder_path}，应对此进行宣贯"
+            f"{PREFIX_ALIYUN} 🚨 紧急下载的文件夹又有新上传：{folder_path}\n"
+            f"当初是跳过稳定期紧急抓的，这次补传说明很可能当时没抓全，建议核实这份数据是否完整\n"
+            f"{_download_summary_line(downloaded)}"
         )
+    else:
+        await send_feishu_message(
+            f"{PREFIX_ALIYUN} ⚠️ 已判定完成的文件夹又有新上传：{folder_path}\n{_download_summary_line(downloaded)}"
+        )
+
+        # 2026-10-28新加：这次重新上传离"当初判定完成"已经超过稳定期阈值
+        # (settings.aliyun_stability_scans_required * 心跳间隔，眼下是5天，
+        # 跟/aliyun/folders-ready用的是同一个算法，以后改配置两边自动一起变)，
+        # 说明飞手不是"刚传完、隔几个小时又补了点"这种正常节奏，而是系统/团队
+        # 都已经把这个文件夹当成"早就完事了"很久之后又冒出来，更可能是飞手
+        # 本身操作习惯有问题，单独点名报出来，方便拿去跟具体的人宣贯——只对
+        # auto路径判断，urgent路径本来就没有"稳定很久"这个概念
+        stable_hours = settings.aliyun_stability_scans_required * ALIYUN_SCAN_INTERVAL_HOURS
+        is_overdue = (
+            ready_event.download_finished_at is not None
+            and download_started_at - ready_event.download_finished_at > timedelta(hours=stable_hours)
+        )
+        if is_overdue:
+            session_name = folder["session_name"]
+            match = SESSION_FOLDER_RE.match(session_name)
+            uploader = match.group("person") if match else "未知"
+            await send_feishu_message(
+                f"{PREFIX_ALIYUN} 📢 已判定完成上传的文件夹再次上传，"
+                f"上传者为 {uploader}，上传文件夹为 {folder_path}，应对此进行宣贯"
+            )
 
     if not reconciled:
         # 同_trigger_download那边的道理：重试RECONCILE_MAX_ATTEMPTS次后文件数
@@ -781,9 +818,28 @@ async def _handle_local_files_missing(
     就会引发大规模重新下载风暴，浪费带宽、刷屏飞书；而且"修复本地磁盘
     完整性"本来就不该是"同步云端新内容"这个模块的职责——发现问题，交给
     人判断是真丢了还是误判、要不要修，这个模块到此为止(2026-10-29跟用户
-    讨论后收窄范围)。"""
+    讨论后收窄范围)。
+
+    2026-12-15加：这个函数本来没有任何去重——只要云端没变、本地还是缺
+    那些文件，每6小时心跳都会无条件再插一条issue+发一条飞书，永远报下去。
+    人工在看板上点"忽略"之后(对应acknowledged_at/acknowledged_note，见
+    add_aliyun_sync_event_tracking_columns.sql)，如果这次缺失的文件集合
+    跟上次被忽略时完全一样，就不再重复报警；集合变了(比如又多丢了别的
+    文件)要重新报，不受历史忽略记录影响——忽略的是"这批具体的文件"，
+    不是"这个文件夹以后随便丢什么都不用管了"。"""
     folder_path = folder["cloud_folder_path"]
     missing_names = [m.get("relative_path") or m.get("name") for m in missing]
+
+    last_ack = await _latest_acknowledged_issue(session, folder["cloud_folder_id"], "local_files_missing")
+    if last_ack is not None:
+        acked_names = {v.get("name") for v in (last_ack.videos or [])}
+        if acked_names == set(missing_names):
+            print(
+                f"[aliyun] 已完成的文件夹本地文件丢失(云端未变)，但跟上次被忽略的文件集合完全一样，不重复报警：{folder_path}",
+                flush=True,
+            )
+            return
+
     print(
         f"[aliyun] 已完成的文件夹本地文件丢失(云端未变)：{folder_path}，"
         f"缺失{len(missing)}个: {missing_names}",

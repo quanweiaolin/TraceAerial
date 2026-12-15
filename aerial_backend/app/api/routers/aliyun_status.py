@@ -49,7 +49,8 @@ def _local_path_for(cloud_folder_path: str) -> str | None:
 _FOLDERS_READY_QUERY = text("""
     WITH latest_ready AS (
         SELECT DISTINCT ON (cloud_folder_id)
-            cloud_folder_id, cloud_folder_path, download_finished_at AS ready_at
+            cloud_folder_id, cloud_folder_path, download_finished_at AS ready_at,
+            jsonb_array_length(coalesce(videos, '[]'::jsonb)) AS file_count
         FROM aliyun_sync_events
         WHERE event_type = 'folder_ready' AND download_finished_at IS NOT NULL
         ORDER BY cloud_folder_id, download_finished_at DESC
@@ -58,17 +59,24 @@ _FOLDERS_READY_QUERY = text("""
         SELECT cloud_folder_id, max(notified_at) AS last_issue_at
         FROM aliyun_sync_events
         -- local_files_missing(本地文件真丢了)跟另外两个一样是实打实的数据
-        -- 问题，2026-11-02加进来一起算"不稳定"。不包括folder_removed_from_
-        -- cloud(下载完成后手动清云端，正常运维流程，不代表数据有问题)和
-        -- invalid_session_name(下载前命名校验就拦下来了，根本进不了这里
-        -- 的latest_ready集合，不会跟这张表的任何一行有关联)。
+        -- 问题，2026-11-02加进来一起算"不稳定"。reupload_after_urgent_
+        -- download(2026-12-15加)是reupload_after_complete的紧急下载版本，
+        -- 同样要计入。不包括folder_removed_from_cloud(下载完成后手动清
+        -- 云端腾空间，正常运维流程，不代表数据有问题)和invalid_session_
+        -- name(下载前命名校验就拦下来了，根本进不了这里的latest_ready
+        -- 集合，不会跟这张表的任何一行有关联)。
         WHERE event_type = 'issue'
-            AND issue_type IN ('reupload_after_complete', 'file_deleted', 'local_files_missing')
+            AND issue_type IN (
+                'reupload_after_complete', 'reupload_after_urgent_download',
+                'file_deleted', 'local_files_missing'
+            )
         GROUP BY cloud_folder_id
     )
     SELECT
+        r.cloud_folder_id,
         r.cloud_folder_path,
         r.ready_at,
+        r.file_count,
         i.last_issue_at,
         (i.last_issue_at IS NULL OR now() - i.last_issue_at > make_interval(hours => :stable_hours)) AS is_stable
     FROM latest_ready r
@@ -92,9 +100,11 @@ async def list_folders_ready(session: AsyncSession = Depends(get_session)):
         "stable_hours_threshold": stable_hours,
         "folders": [
             {
+                "cloud_folder_id": r["cloud_folder_id"],
                 "cloud_folder_path": r["cloud_folder_path"],
                 "local_path": _local_path_for(r["cloud_folder_path"]),
                 "ready_at": r["ready_at"],
+                "file_count": r["file_count"],
                 "last_issue_at": r["last_issue_at"],
                 "is_stable": r["is_stable"],
             }
@@ -122,6 +132,7 @@ _FOLDERS_PENDING_QUERY = text("""
         FROM aliyun_folder_scans ORDER BY cloud_folder_id, scanned_at DESC
     )
     SELECT
+        s.cloud_folder_id,
         s.cloud_folder_path,
         EXTRACT(EPOCH FROM (now() - COALESCE(c.changed_at, f.first_seen_at))) / 3600 AS stable_hours
     FROM latest_scan s
@@ -147,6 +158,7 @@ async def list_folders_pending(session: AsyncSession = Depends(get_session)):
         "stable_hours_threshold": stable_hours_threshold,
         "folders": [
             {
+                "cloud_folder_id": r["cloud_folder_id"],
                 "cloud_folder_path": r["cloud_folder_path"],
                 "stable_hours": round(r["stable_hours"], 1) if r["stable_hours"] is not None else None,
             }
@@ -176,7 +188,10 @@ _RECENT_ATTENTION_ISSUES_QUERY = text("""
         cloud_folder_path, issue_type, created_at
     FROM aliyun_sync_events
     WHERE event_type = 'issue'
-        AND issue_type IN ('reupload_after_complete', 'file_deleted', 'local_files_missing', 'invalid_session_name')
+        AND issue_type IN (
+            'reupload_after_complete', 'reupload_after_urgent_download',
+            'file_deleted', 'local_files_missing', 'invalid_session_name'
+        )
     ORDER BY cloud_folder_id, created_at DESC
     LIMIT 20
 """)

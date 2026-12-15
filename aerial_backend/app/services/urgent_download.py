@@ -325,6 +325,7 @@ async def run_worker(session_name: str, drive_id: str, cloud_folder_id: str) -> 
             download_started_at=download_started_at,
             download_finished_at=download_finished_at,
             notified_at=datetime.now(timezone.utc),
+            triggered_by="urgent",
         ))
         await session.commit()
 

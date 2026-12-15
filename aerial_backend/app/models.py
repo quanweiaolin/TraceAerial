@@ -273,6 +273,12 @@ class AliyunSyncEvent(Base):
     download_finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    # 见 add_aliyun_sync_event_tracking_columns.sql：只给folder_ready事件填，
+    # 'auto'|'urgent'，NULL(历史数据)按auto兜底
+    triggered_by: Mapped[str | None] = mapped_column(String(16))
+    # 只给issue事件填，人工"忽略"标记，见同一份SQL顶部注释
+    acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    acknowledged_note: Mapped[str | None] = mapped_column(Text)
 
 
 class AliyunFolderScan(Base):
