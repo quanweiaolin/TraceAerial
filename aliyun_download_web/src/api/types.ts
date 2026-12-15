@@ -1,0 +1,68 @@
+// 跟后端 app/api/routers/aliyun_dashboard.py 的 GET /aliyun/dashboard
+// 真实返回形状一一对应。颜色/文案判断全在后端算好(label/severity/detail)，
+// 前端只管渲染，不自己重新判断一遍——跟后端模块docstring说的"颜色/角标
+// 判断规则只写一处"是同一个原则，不要在这个文件里加任何业务判断函数。
+
+export type FolderStatus = "invalid_name" | "pending" | "ready";
+export type IssueSeverity = "warn" | "crit";
+
+export interface FolderBadge {
+  issue_id: number;
+  issue_type: string;
+  severity: IssueSeverity;
+  label: string;
+  detail: string;
+  created_at: string;
+}
+
+export interface InvalidNameFolder {
+  status: "invalid_name";
+  cloud_folder_id: string;
+  cloud_folder_path: string;
+  current_name: string | null;
+  diagnosis: string[];
+  reported_at: string;
+  badge: null;
+}
+
+export interface PendingFolder {
+  status: "pending";
+  cloud_folder_id: string;
+  cloud_folder_path: string;
+  stable_hours: number | null;
+  stable_scans: number;
+  required_scans: number;
+  badge: null;
+}
+
+export interface ReadyFolder {
+  status: "ready";
+  cloud_folder_id: string;
+  cloud_folder_path: string;
+  local_path: string | null;
+  ready_at: string;
+  file_count: number;
+  badge: FolderBadge | null;
+}
+
+export type DashboardFolder = InvalidNameFolder | PendingFolder | ReadyFolder;
+
+export interface DashboardResponse {
+  stable_hours_threshold: number;
+  required_scans: number;
+  folders: DashboardFolder[];
+}
+
+export interface UrgentDownloadResponse {
+  status: string;
+  session_name: string;
+  drive_id: string;
+  log_path: string;
+  message: string;
+}
+
+export interface FixFolderNameResponse {
+  status: string;
+  new_name: string;
+  message: string;
+}
