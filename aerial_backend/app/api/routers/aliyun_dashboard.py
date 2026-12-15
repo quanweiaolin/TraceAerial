@@ -37,6 +37,8 @@ from app.models import AliyunSyncEvent
 from app.services.aliyun_sync import ALIYUN_SCAN_INTERVAL_HOURS, _build_cli
 from app.services.session_naming import SESSION_FOLDER_RE, diagnose_session_folder_name
 
+from pds_sync.core import PdsError, list_drives
+
 router = APIRouter(prefix="/aliyun", tags=["aliyun"])
 
 
@@ -174,16 +176,39 @@ async def get_dashboard(session: AsyncSession = Depends(get_session)):
 
 
 class FixFolderNameRequest(BaseModel):
-    drive_id: str
     cloud_folder_id: str
     new_name: str
 
 
+def _resolve_drive_id(cli: Any, cloud_folder_id: str) -> str:
+    """给cloud_folder_id配对出它所在的drive_id——这张表目前没存issue事件
+    对应的drive_id(2026-12-15最初打算让人工填，后来实测生产配置
+    AERIAL_ALIYUN_SPACES=["personal","team","enterprise"]虽然列了3个空间，
+    但2026-12-16查生产日志`[aliyun] 扫描完成: drive_count=1`——实际只有1个
+    drive在用，3选1的穷举成本低到可以直接自动做，不用再让人去阿里云控制台
+    确认这个值)。
+
+    跟urgent_download.py的resolve_at_root同一个思路，但那边是按名字在根
+    目录下resolve-path(找不到新文件夹)，这里反过来：已经知道file_id，
+    只是不知道它属于哪个drive，所以用get-file逐个drive去试，能查到
+    (不报错)的那个就是对的。是同步阻塞调用，调用方要丢进线程池。"""
+    drives = list_drives(cli, settings.aliyun_spaces)
+    for drive in drives:
+        drive_id = str(drive.get("drive_id") or "")
+        if not drive_id:
+            continue
+        try:
+            cli.pds(["get-file", "--drive-id", drive_id, "--file-id", cloud_folder_id])
+        except PdsError:
+            continue
+        return drive_id
+    raise PdsError(f"在配置的{len(drives)}个drive里都找不到file_id={cloud_folder_id}")
+
+
 @router.post("/fix-folder-name")
 async def fix_folder_name(payload: FixFolderNameRequest, session: AsyncSession = Depends(get_session)):
-    """把云端文件夹改名改成符合SESSION_FOLDER_RE规范的名字。drive_id由操作
-    的人自己从阿里云控制台确认后填进来(2026-12-15跟用户确认：这张表目前
-    没存issue事件对应的drive_id，不建schema改动去解决，人工填更简单)。
+    """把云端文件夹改名改成符合SESSION_FOLDER_RE规范的名字。drive_id不用
+    人工填，后端自动在配置的几个空间里probe出来，见_resolve_drive_id。
 
     改名调用的是aliyun pds update-file(跟pds-drive-sync里其余下载逻辑一样，
     走同一个CLI二进制)，不是pds_sync.core里现成的函数——那边没有包装这个
@@ -193,7 +218,7 @@ async def fix_folder_name(payload: FixFolderNameRequest, session: AsyncSession =
     改名生效后云端这边的名字已经对了，但这张表里对应的invalid_session_name
     issue要等下一次心跳(最长6小时)扫到新名字才会真的从"红色"列表里消失——
     这里先把这条issue标记为已忽略，让看板立刻不再显示它，避免用户以为
-    改名没生效。如果改名其实失败了(比如传错file_id)，不会误标记——只有
+    改名没生效。如果改名其实失败了(比如file_id不存在)，不会误标记——只有
     CLI调用成功返回才会走到这一步。"""
     if SESSION_FOLDER_RE.match(payload.new_name) is None:
         raise HTTPException(
@@ -203,16 +228,17 @@ async def fix_folder_name(payload: FixFolderNameRequest, session: AsyncSession =
 
     cli = _build_cli()
     try:
+        drive_id = await asyncio.to_thread(_resolve_drive_id, cli, payload.cloud_folder_id)
         await asyncio.to_thread(
             cli.pds,
             [
                 "update-file",
-                "--drive-id", payload.drive_id,
+                "--drive-id", drive_id,
                 "--file-id", payload.cloud_folder_id,
                 "--name", payload.new_name,
             ],
         )
-    except Exception as exc:  # noqa: BLE001  CLI失败原因多种多样(drive_id填错/file_id不存在/网络)，原样透出给前端展示
+    except Exception as exc:  # noqa: BLE001  CLI失败原因多种多样(file_id不存在/网络)，原样透出给前端展示
         raise HTTPException(status_code=502, detail=f"调用阿里云CLI改名失败：{exc}") from exc
 
     result = await session.execute(

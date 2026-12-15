@@ -19,7 +19,7 @@ uvicorn端口)。如果后端跑在别的地址，设置环境变量`VITE_DEV_PR
 
 - `GET /aliyun/dashboard` — 看板主数据源，后端已经把红/黄/绿状态+角标文案拼好，前端不做任何业务判断
 - `POST /aliyun/urgent-download?session_name=...` — 紧急下载/再次下载都走这个(已有接口，没改)
-- `POST /aliyun/fix-folder-name` — 改云端文件夹名，`drive_id`要操作的人自己从阿里云控制台确认后填
+- `POST /aliyun/fix-folder-name` — 改云端文件夹名，`drive_id`后端自动probe(生产实测只有1个drive在用)
 - `POST /aliyun/issues/{id}/acknowledge` — "标记已处理"/"忽略"，同一个接口
 
 部署前记得先在数据库上手动跑一次 `add_aliyun_sync_event_tracking_columns.sql`(仓库根目录)——这几个

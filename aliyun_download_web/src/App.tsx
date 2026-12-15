@@ -142,12 +142,12 @@ export default function App() {
     }
   }
 
-  async function doRename(driveId: string, cloudFolderId: string, newName: string) {
+  async function doRename(cloudFolderId: string, newName: string) {
     setBusy(true);
     try {
       const res = await apiFetch<FixFolderNameResponse>("/aliyun/fix-folder-name", {
         method: "POST",
-        body: JSON.stringify({ drive_id: driveId, cloud_folder_id: cloudFolderId, new_name: newName }),
+        body: JSON.stringify({ cloud_folder_id: cloudFolderId, new_name: newName }),
       });
       pushToast(res.message);
       closeDrawer();
@@ -320,7 +320,7 @@ export default function App() {
           onClose={closeDrawer}
           onUrgentDownload={() => doUrgentDownload(sessionNameOf(open.cloud_folder_path))}
           onAcknowledge={(issueId, note, msg) => doAcknowledge(issueId, note, msg)}
-          onRename={(driveId, newName) => doRename(driveId, open.cloud_folder_id, newName)}
+          onRename={(newName) => doRename(open.cloud_folder_id, newName)}
         />
       )}
 
@@ -490,9 +490,8 @@ function DrawerPanel({
   onClose: () => void;
   onUrgentDownload: () => void;
   onAcknowledge: (issueId: number, note: string | undefined, msg: string) => void;
-  onRename: (driveId: string, newName: string) => void;
+  onRename: (newName: string) => void;
 }) {
-  const [driveId, setDriveId] = useState("");
   const [newName, setNewName] = useState(
     folder.status === "invalid_name" ? folder.current_name ?? "" : "",
   );
@@ -535,17 +534,6 @@ function DrawerPanel({
             <div>
               <div className="section-title">修正后的文件夹名</div>
               <div className="rename-form">
-                <div className="rename-field">
-                  <label>
-                    drive_id <span className="hint">从阿里云控制台确认后填入</span>
-                  </label>
-                  <input
-                    type="text"
-                    value={driveId}
-                    onChange={(e) => setDriveId(e.target.value)}
-                    placeholder="例如 abc123..."
-                  />
-                </div>
                 <div className="rename-field">
                   <label>
                     新名字
@@ -639,8 +627,8 @@ function DrawerPanel({
             </button>
             <button
               className="btn btn-primary"
-              disabled={!nameValid || !driveId.trim() || busy}
-              onClick={() => onRename(driveId.trim(), newName.trim())}
+              disabled={!nameValid || busy}
+              onClick={() => onRename(newName.trim())}
             >
               提交改名
             </button>
