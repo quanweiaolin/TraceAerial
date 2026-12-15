@@ -182,27 +182,28 @@ class FixFolderNameRequest(BaseModel):
 
 def _resolve_drive_id(cli: Any, cloud_folder_id: str) -> str:
     """给cloud_folder_id配对出它所在的drive_id——这张表目前没存issue事件
-    对应的drive_id(2026-12-15最初打算让人工填，后来实测生产配置
-    AERIAL_ALIYUN_SPACES=["personal","team","enterprise"]虽然列了3个空间，
-    但2026-12-16查生产日志`[aliyun] 扫描完成: drive_count=1`——实际只有1个
-    drive在用，3选1的穷举成本低到可以直接自动做，不用再让人去阿里云控制台
-    确认这个值)。
+    对应的drive_id。2026-12-16用户直接查了账号真实情况确认：
+    AERIAL_ALIYUN_SPACES虽然配了personal/team/enterprise三个空间，这个
+    阿里云企业账号下personal/team压根没有对应的drive，固定只有1个
+    space_type='enterprise'的drive(drive_id='2')，不是"漏扫了什么"，是
+    账号的真实结构。既然确定不存在"同一个file_id可能分属多个drive"这种
+    歧义，没必要再对每个drive挨个调get-file去probe验证——list_drives()
+    本身已经是权威来源，只有1个结果就直接用。
 
-    跟urgent_download.py的resolve_at_root同一个思路，但那边是按名字在根
-    目录下resolve-path(找不到新文件夹)，这里反过来：已经知道file_id，
-    只是不知道它属于哪个drive，所以用get-file逐个drive去试，能查到
-    (不报错)的那个就是对的。是同步阻塞调用，调用方要丢进线程池。"""
+    如果以后这个账号真的多了第二个drive(目前没有迹象)，这里会直接报错
+    (不会猜)，需要人工决定cloud_folder_id具体属于哪个——到那时候再加回
+    按file_id探测的逻辑，不要在只有1个drive的现状下为可能性做提前优化。
+    是同步阻塞调用，调用方要丢进线程池。"""
     drives = list_drives(cli, settings.aliyun_spaces)
-    for drive in drives:
-        drive_id = str(drive.get("drive_id") or "")
-        if not drive_id:
-            continue
-        try:
-            cli.pds(["get-file", "--drive-id", drive_id, "--file-id", cloud_folder_id])
-        except PdsError:
-            continue
-        return drive_id
-    raise PdsError(f"在配置的{len(drives)}个drive里都找不到file_id={cloud_folder_id}")
+    if len(drives) != 1:
+        raise PdsError(
+            f"预期账号下只有1个drive，实际找到{len(drives)}个，没法自动判断"
+            f"file_id={cloud_folder_id}属于哪一个，需要人工确认"
+        )
+    drive_id = str(drives[0].get("drive_id") or "")
+    if not drive_id:
+        raise PdsError("list_drives返回的drive信息里没有drive_id字段")
+    return drive_id
 
 
 @router.post("/fix-folder-name")
