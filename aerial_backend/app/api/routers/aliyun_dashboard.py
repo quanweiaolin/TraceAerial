@@ -79,6 +79,13 @@ def _issue_label_and_detail(issue_type: str, videos: list[dict[str, Any]] | None
     return (issue_type, "warn", "未知问题类型")
 
 
+# 2026-12-16加：改名成功后acknowledge用这个固定前缀打note(见fix_folder_name)，
+# 跟人工手动点"忽略"区分开——都会把acknowledged_at打上，但语义不一样：改名
+# 是"马上就不是invalid_name了，等心跳确认"，忽略是"就不管这个文件夹了，
+# 但还能随时重新监控/改名"。只用字符串前缀区分，不新加列，这张表的note本来
+# 就是给人看的自由文本，没必要为这一个区分单独建字段。
+_RENAMED_ACK_NOTE_PREFIX = "已改名为 "
+
 _INVALID_NAME_QUERY = text("""
     SELECT DISTINCT ON (cloud_folder_id)
         id, cloud_folder_id, cloud_folder_path, videos, created_at
@@ -87,6 +94,23 @@ _INVALID_NAME_QUERY = text("""
         AND acknowledged_at IS NULL
         -- 一旦这个cloud_folder_id在aliyun_folder_scans里出现过，说明改名
         -- 已经生效、心跳已经把它当成合法会话文件夹收进来了，不该再显示成红色
+        AND cloud_folder_id NOT IN (SELECT DISTINCT cloud_folder_id FROM aliyun_folder_scans)
+    ORDER BY cloud_folder_id, created_at DESC
+""")
+
+# 人工手动"忽略"过的命名错误文件夹——跟上面_INVALID_NAME_QUERY互斥(这张表
+# 的acknowledged_at一个是NULL一个不是)，前端单独一个"已忽略"状态展示，
+# 不是直接从看板消失(2026-12-16根用户要求：网盘上很多东西本身就不需要
+# 下载，忽略之后应该还能看到、还能随时重新监控或改名)。改名acknowledge
+# 用的note固定以_RENAMED_ACK_NOTE_PREFIX开头，这里用NOT LIKE排除掉，
+# 不然刚改完名、还没等到下次心跳确认的那个窗口期会被误判成"已忽略"。
+_IGNORED_NAME_QUERY = text("""
+    SELECT DISTINCT ON (cloud_folder_id)
+        id, cloud_folder_id, cloud_folder_path, videos, created_at, acknowledged_note
+    FROM aliyun_sync_events
+    WHERE event_type = 'issue' AND issue_type = 'invalid_session_name'
+        AND acknowledged_at IS NOT NULL
+        AND (acknowledged_note IS NULL OR acknowledged_note NOT LIKE :renamed_prefix)
         AND cloud_folder_id NOT IN (SELECT DISTINCT cloud_folder_id FROM aliyun_folder_scans)
     ORDER BY cloud_folder_id, created_at DESC
 """)
@@ -125,6 +149,27 @@ async def get_dashboard(session: AsyncSession = Depends(get_session)):
             # 用的是同一个函数，不会出现"诊断说没问题但其实还是被拒绝"
             "diagnosis": diagnose_session_folder_name(current_name) if current_name else [],
             "reported_at": r["created_at"],
+            # 2026-12-16加：给前端"忽略"按钮用，复用通用的/issues/{id}/acknowledge，
+            # 不需要单独开一个忽略接口
+            "issue_id": r["id"],
+            "badge": None,
+        })
+
+    ignored_rows = (
+        await session.execute(_IGNORED_NAME_QUERY, {"renamed_prefix": f"{_RENAMED_ACK_NOTE_PREFIX}%"})
+    ).mappings().all()
+    for r in ignored_rows:
+        videos = r["videos"] or []
+        current_name = videos[0].get("name") if videos else None
+        folders.append({
+            "status": "ignored",
+            "cloud_folder_id": r["cloud_folder_id"],
+            "cloud_folder_path": r["cloud_folder_path"],
+            "current_name": current_name,
+            "diagnosis": diagnose_session_folder_name(current_name) if current_name else [],
+            "reported_at": r["created_at"],
+            "ignore_issue_id": r["id"],
+            "ignore_note": r["acknowledged_note"],
             "badge": None,
         })
 
@@ -263,7 +308,7 @@ async def fix_folder_name(payload: FixFolderNameRequest, session: AsyncSession =
         now = datetime.now(timezone.utc)
         for issue in issues:
             issue.acknowledged_at = now
-            issue.acknowledged_note = f"已改名为 {payload.new_name}，等待下次心跳重新识别"
+            issue.acknowledged_note = f"{_RENAMED_ACK_NOTE_PREFIX}{payload.new_name}，等待下次心跳重新识别"
         await session.commit()
 
     return {
@@ -292,3 +337,19 @@ async def acknowledge_issue(issue_id: int, payload: AcknowledgeIssueRequest, ses
     issue.acknowledged_note = payload.note
     await session.commit()
     return {"status": "acknowledged", "issue_id": issue_id}
+
+
+@router.post("/issues/{issue_id}/reopen")
+async def reopen_issue(issue_id: int, session: AsyncSession = Depends(get_session)):
+    """跟acknowledge反过来：把acknowledged_at/acknowledged_note清空，issue
+    重新变成"未处理"状态。2026-12-16加，专门给"已忽略"的命名错误文件夹用——
+    忽略不是永久的，用户随时可能改主意想重新监控/改名这个文件夹。只清这
+    两个字段，不改videos/cloud_folder_id等其他字段，重新打开后这条issue
+    会重新出现在对应的_INVALID_NAME_QUERY之类的"未处理"查询里。"""
+    issue = await session.get(AliyunSyncEvent, issue_id)
+    if issue is None or issue.event_type != "issue":
+        raise HTTPException(status_code=404, detail=f"issue不存在: {issue_id}")
+    issue.acknowledged_at = None
+    issue.acknowledged_note = None
+    await session.commit()
+    return {"status": "reopened", "issue_id": issue_id}

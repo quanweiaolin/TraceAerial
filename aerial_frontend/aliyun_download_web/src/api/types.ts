@@ -3,7 +3,7 @@
 // 前端只管渲染，不自己重新判断一遍——跟后端模块docstring说的"颜色/角标
 // 判断规则只写一处"是同一个原则，不要在这个文件里加任何业务判断函数。
 
-export type FolderStatus = "invalid_name" | "pending" | "ready";
+export type FolderStatus = "invalid_name" | "ignored" | "pending" | "ready";
 export type IssueSeverity = "warn" | "crit";
 
 export interface FolderBadge {
@@ -22,6 +22,22 @@ export interface InvalidNameFolder {
   current_name: string | null;
   diagnosis: string[];
   reported_at: string;
+  issue_id: number;
+  badge: null;
+}
+
+// 2026-12-16加：人工手动"忽略"过的命名错误文件夹——跟InvalidNameFolder
+// 字段基本一样(还是同一个文件夹，名字还是不合规范)，多了ignore_issue_id
+// (给"重新监控"按钮调POST /issues/{id}/reopen用)。
+export interface IgnoredFolder {
+  status: "ignored";
+  cloud_folder_id: string;
+  cloud_folder_path: string;
+  current_name: string | null;
+  diagnosis: string[];
+  reported_at: string;
+  ignore_issue_id: number;
+  ignore_note: string | null;
   badge: null;
 }
 
@@ -45,7 +61,7 @@ export interface ReadyFolder {
   badge: FolderBadge | null;
 }
 
-export type DashboardFolder = InvalidNameFolder | PendingFolder | ReadyFolder;
+export type DashboardFolder = InvalidNameFolder | IgnoredFolder | PendingFolder | ReadyFolder;
 
 export interface DashboardResponse {
   stable_hours_threshold: number;

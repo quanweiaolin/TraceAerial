@@ -176,6 +176,7 @@ button { font-family: inherit; }
 .stat.warn { --stat-color: var(--warn); }
 .stat.ok { --stat-color: var(--ok); }
 .stat.all { --stat-color: var(--accent); }
+.stat.muted { --stat-color: var(--text-faint); }
 
 /* ---------- Quick trigger ---------- */
 .quickbar {
@@ -280,6 +281,8 @@ td { padding: 11px 16px; vertical-align: middle; }
 .pill.warn .dot { background: var(--warn); }
 .pill.ok { background: var(--ok-soft); color: var(--ok-ink); }
 .pill.ok .dot { background: var(--ok); }
+.pill.muted { background: var(--surface-sunken); color: var(--text-muted); }
+.pill.muted .dot { background: var(--text-faint); }
 
 .badge-flag {
   display: inline-flex;

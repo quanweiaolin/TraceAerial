@@ -4,6 +4,7 @@ import type {
   DashboardFolder,
   DashboardResponse,
   FixFolderNameResponse,
+  IgnoredFolder,
   InvalidNameFolder,
   PendingFolder,
   ReadyFolder,
@@ -19,17 +20,20 @@ const NAME_RE = new RegExp(
   `^[a-z]+_[a-z0-9]+_(${DEVICE_WHITELIST.join("|")})_\\d+m_[a-z]+_\\d{8}$`,
 );
 
-type Filter = "all" | "invalid_name" | "pending" | "ready";
+type Filter = "all" | "invalid_name" | "ignored" | "pending" | "ready";
 
 const STATUS_LABEL: Record<Exclude<Filter, "all">, string> = {
   invalid_name: "命名错误",
+  ignored: "已忽略",
   pending: "监控中",
   ready: "已下载",
 };
 
-const STATUS_TIP: Record<"invalid_name" | "pending" | "ready", string> = {
+const STATUS_TIP: Record<"invalid_name" | "ignored" | "pending" | "ready", string> = {
   invalid_name:
     "文件夹名不符合 city_site_drone_height_person_date 规范，系统拒绝下载，需要改对云端文件夹名才会被重新识别",
+  ignored:
+    "人工标记为不需要处理(比如网盘上本来就不打算下载的内容)——随时可以重新监控或改名，不是永久的",
   pending: "云端内容连续若干次心跳都没变化，正在累计稳定期；满设定天数自动下载，也可以在这之前手动紧急下载",
   ready: "已经下载完成并扫描入库；如果角标亮起，说明入库之后这个文件夹又发生了别的情况",
 };
@@ -93,6 +97,7 @@ export default function App() {
     () => ({
       all: folders.length,
       invalid_name: folders.filter((f) => f.status === "invalid_name").length,
+      ignored: folders.filter((f) => f.status === "ignored").length,
       pending: folders.filter((f) => f.status === "pending").length,
       ready: folders.filter((f) => f.status === "ready").length,
       readyWithBadge: folders.filter((f) => f.status === "ready" && (f as ReadyFolder).badge).length,
@@ -133,6 +138,20 @@ export default function App() {
         body: JSON.stringify({ note: note || null }),
       });
       pushToast(successMsg);
+      closeDrawer();
+      load();
+    } catch (err) {
+      pushToast(err instanceof ApiError ? err.message : "操作失败", "err");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function doReopen(issueId: number) {
+    setBusy(true);
+    try {
+      await apiFetch(`/aliyun/issues/${issueId}/reopen`, { method: "POST" });
+      pushToast("已重新放回监控列表");
       closeDrawer();
       load();
     } catch (err) {
@@ -229,6 +248,18 @@ export default function App() {
           <span className="sub">需要改云端文件夹名</span>
         </button>
         <button
+          className="stat muted"
+          aria-pressed={filter === "ignored"}
+          onClick={() => setFilter("ignored")}
+        >
+          <span className="stat-top">
+            <span className="dot" />
+            <span className="label">已忽略</span>
+          </span>
+          <span className="num">{counts.ignored}</span>
+          <span className="sub">随时可重新监控</span>
+        </button>
+        <button
           className="stat warn"
           aria-pressed={filter === "pending"}
           onClick={() => setFilter("pending")}
@@ -302,6 +333,7 @@ export default function App() {
                       setDrawerMode(mode);
                     }}
                     onQuickAck={(issueId, msg) => doAcknowledge(issueId, undefined, msg)}
+                    onQuickReopen={(issueId) => doReopen(issueId)}
                   />
                 ))}
               </tbody>
@@ -327,6 +359,7 @@ export default function App() {
           onUrgentDownload={() => doUrgentDownload(sessionNameOf(open.cloud_folder_path))}
           onAcknowledge={(issueId, note, msg) => doAcknowledge(issueId, note, msg)}
           onRename={(newName) => doRename(open.cloud_folder_id, newName)}
+          onReopen={(issueId) => doReopen(issueId)}
         />
       )}
 
@@ -341,8 +374,8 @@ export default function App() {
   );
 }
 
-function Pill({ status }: { status: "invalid_name" | "pending" | "ready" }) {
-  const cls = status === "invalid_name" ? "crit" : status === "pending" ? "warn" : "ok";
+function Pill({ status }: { status: "invalid_name" | "ignored" | "pending" | "ready" }) {
+  const cls = status === "invalid_name" ? "crit" : status === "ignored" ? "muted" : status === "pending" ? "warn" : "ok";
   return (
     <span className={`pill ${cls} tip`} data-tip={STATUS_TIP[status]}>
       <span className="dot" />
@@ -365,14 +398,16 @@ function Row({
   isOpen,
   onOpen,
   onQuickAck,
+  onQuickReopen,
 }: {
   folder: DashboardFolder;
   isOpen: boolean;
   onOpen: (mode: "view" | "rename" | "urgent") => void;
   onQuickAck: (issueId: number, msg: string) => void;
+  onQuickReopen: (issueId: number) => void;
 }) {
   return (
-    <tr className={isOpen ? "is-open" : ""} onClick={() => onOpen(folder.status === "invalid_name" ? "rename" : folder.status === "pending" ? "urgent" : "view")}>
+    <tr className={isOpen ? "is-open" : ""} onClick={() => onOpen(folder.status === "invalid_name" || folder.status === "ignored" ? "rename" : folder.status === "pending" ? "urgent" : "view")}>
       <td>
         <Pill status={folder.status} />
       </td>
@@ -388,7 +423,7 @@ function Row({
       <td>{progressCell(folder)}</td>
       <td>
         <div className="row-actions" onClick={(e) => e.stopPropagation()}>
-          {actionButtons(folder, onOpen, onQuickAck)}
+          {actionButtons(folder, onOpen, onQuickAck, onQuickReopen)}
         </div>
       </td>
     </tr>
@@ -397,6 +432,7 @@ function Row({
 
 function metaLine(folder: DashboardFolder): string {
   if (folder.status === "invalid_name") return "点击查看逐字段诊断和改名表单";
+  if (folder.status === "ignored") return "点击查看详情，可重新监控或改名";
   if (folder.status === "pending") {
     return folder.stable_hours !== null ? `已稳定 ${folder.stable_hours} 小时` : "刚开始监控";
   }
@@ -429,6 +465,13 @@ function progressCell(folder: DashboardFolder) {
       </div>
     );
   }
+  if (folder.status === "ignored") {
+    return (
+      <span className="stab-label" style={{ color: "var(--text-faint)" }}>
+        忽略于 {new Date(folder.reported_at).toLocaleString("zh-CN")}
+      </span>
+    );
+  }
   const n = folder as InvalidNameFolder;
   return (
     <span className="stab-label" style={{ color: "var(--crit-ink)" }}>
@@ -441,12 +484,35 @@ function actionButtons(
   folder: DashboardFolder,
   onOpen: (mode: "view" | "rename" | "urgent") => void,
   onQuickAck: (issueId: number, msg: string) => void,
+  onQuickReopen: (issueId: number) => void,
 ) {
   if (folder.status === "invalid_name") {
     return (
-      <button className="btn btn-sm" onClick={() => onOpen("rename")}>
-        改名
-      </button>
+      <>
+        <button
+          className="btn btn-sm"
+          onClick={() =>
+            onQuickAck((folder as InvalidNameFolder).issue_id, "已忽略：网盘上这个文件夹不需要下载，随时可以重新监控或改名")
+          }
+        >
+          忽略
+        </button>
+        <button className="btn btn-sm btn-primary" onClick={() => onOpen("rename")}>
+          改名
+        </button>
+      </>
+    );
+  }
+  if (folder.status === "ignored") {
+    return (
+      <>
+        <button className="btn btn-sm" onClick={() => onQuickReopen((folder as IgnoredFolder).ignore_issue_id)}>
+          重新监控
+        </button>
+        <button className="btn btn-sm btn-primary" onClick={() => onOpen("rename")}>
+          改名
+        </button>
+      </>
     );
   }
   if (folder.status === "pending") {
@@ -488,6 +554,7 @@ function DrawerPanel({
   onUrgentDownload,
   onAcknowledge,
   onRename,
+  onReopen,
 }: {
   folder: DashboardFolder;
   mode: "view" | "rename" | "urgent" | null;
@@ -497,9 +564,10 @@ function DrawerPanel({
   onUrgentDownload: () => void;
   onAcknowledge: (issueId: number, note: string | undefined, msg: string) => void;
   onRename: (newName: string) => void;
+  onReopen: (issueId: number) => void;
 }) {
   const [newName, setNewName] = useState(
-    folder.status === "invalid_name" ? folder.current_name ?? "" : "",
+    folder.status === "invalid_name" || folder.status === "ignored" ? folder.current_name ?? "" : "",
   );
   const nameValid = NAME_RE.test(newName.trim());
 
@@ -521,8 +589,13 @@ function DrawerPanel({
       </div>
 
       <div className="drawer-body">
-        {folder.status === "invalid_name" && (
+        {(folder.status === "invalid_name" || folder.status === "ignored") && (
           <>
+            {folder.status === "ignored" && folder.ignore_note && (
+              <div className="diag-item" style={{ background: "var(--warn-soft)", color: "var(--warn-ink)" }}>
+                忽略备注：{folder.ignore_note}
+              </div>
+            )}
             <div>
               <div className="section-title">诊断</div>
               <div className="diag-list">
@@ -630,6 +703,30 @@ function DrawerPanel({
           <>
             <button className="btn" onClick={onClose}>
               取消
+            </button>
+            <button
+              className="btn"
+              disabled={busy}
+              onClick={() => onAcknowledge(folder.issue_id, undefined, "已忽略：网盘上这个文件夹不需要下载，随时可以重新监控或改名")}
+            >
+              忽略
+            </button>
+            <button
+              className="btn btn-primary"
+              disabled={!nameValid || busy}
+              onClick={() => onRename(newName.trim())}
+            >
+              提交改名
+            </button>
+          </>
+        )}
+        {folder.status === "ignored" && (
+          <>
+            <button className="btn" onClick={onClose}>
+              取消
+            </button>
+            <button className="btn" disabled={busy} onClick={() => onReopen(folder.ignore_issue_id)}>
+              重新监控
             </button>
             <button
               className="btn btn-primary"
