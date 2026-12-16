@@ -30,8 +30,10 @@ SESSION_FOLDER_RE，例如 changchun_panshiroad_m3e_200m_wangziyu_20260912)，
   4. 已经判定完成的文件夹继续被监控：
      - 又有新文件/变大 → 飞书提示(不是错误，继续下载新增部分) +
        写issue事件(reupload_after_complete)
-     - 变小/文件不见了(云端这边) → 对比上一次有完整文件列表的心跳，找出
-       具体丢了哪个文件 → 飞书提示 + 写issue事件(file_deleted)
+     - 变小/文件不见了(云端这边) → 不报警(2026-12-16跟人确认：阿里云是
+       中转盘，确认下载完之后主动清空云端腾空间是正常操作，不是异常；
+       本地磁盘是不是真的也丢了，交给下面"云端没变"这条分支在后续心跳
+       里独立查)
      - 云端没变(这是大多数心跳的情况) → 额外检查一下本地磁盘上这些文件
        是否还真的在(2026-10-29真实事故：本地整理文件夹时把36个MP4弄丢了，
        云端这边完全没变，之前的逻辑在这里直接return，完全没有机会发现本地
@@ -313,19 +315,6 @@ async def _latest_acknowledged_issue(
     return result.scalar_one_or_none()
 
 
-async def _last_known_files(session: AsyncSession, cloud_folder_id: str) -> list[dict[str, Any]] | None:
-    """上一次changed=True的心跳里存的完整文件列表，用于跟这次的文件列表diff。"""
-    result = await session.execute(
-        select(AliyunFolderScan)
-        .where(AliyunFolderScan.cloud_folder_id == cloud_folder_id)
-        .where(AliyunFolderScan.changed.is_(True))
-        .order_by(AliyunFolderScan.scanned_at.desc())
-        .limit(1)
-    )
-    row = result.scalar_one_or_none()
-    return row.files if row is not None else None
-
-
 def _cleanup_stale_download_temp_files(directory: Path) -> None:
     """清理底层aliyun CLI自己内部下载机制留下的.pds-download-*残留文件——
     这个命名不是我们自己代码起的(搜过pds_sync源码里没有这个约定)，是aliyun
@@ -460,8 +449,7 @@ async def _download_folder_files(folder: dict[str, Any], cli: PdsCli) -> list[di
 def _missing_local_files(
     folder: dict[str, Any], file_entries: list[dict[str, Any]], download_root: Path
 ) -> list[dict[str, Any]]:
-    """给定一批文件条目(可以是folder['raw_files']全集，也可以是任意子集，
-    比如_handle_possible_deletion只想查"云端刚丢的那几个"local是否也没了)，
+    """给定一批文件条目(可以是folder['raw_files']全集，也可以是任意子集)，
     按预期的本地路径(跟_download_folder_files算本地路径用的是同一套拼接
     逻辑)检查是否真的还是一个文件——这是唯一可靠的"到底还在不在"的判据，
     不靠videos表的sha1列：sha1只有在文件真实存在、被读过的时候才能算出来，
@@ -754,55 +742,6 @@ async def _handle_reupload(
         )
 
 
-async def _handle_possible_deletion(
-    session: AsyncSession,
-    folder: dict[str, Any],
-    file_entries: list[dict[str, Any]],
-) -> None:
-    folder_path = folder["cloud_folder_path"]
-    last_files = await _last_known_files(session, folder["cloud_folder_id"])
-    missing_entries: list[dict[str, Any]] = []
-    if last_files is not None:
-        current_ids = {f["file_id"] for f in file_entries}
-        missing_entries = [f for f in last_files if f["file_id"] not in current_ids]
-    missing_names = [f["name"] for f in missing_entries]
-
-    # 2026-10-29加：云端丢了文件不代表本地也丢了——本地如果还有完整备份，
-    # 这条告警只是"提醒注意"；本地也没有的话，说明这份内容真的彻底没了，
-    # 要升级成"严重告警"。复用_missing_local_files同一套"按预期路径查
-    # is_file()"逻辑，不是另外发明一套判断方式。last_files为None(历史
-    # 记录不足，连丢了哪几个文件都对比不出来)时没法查具体是哪几个文件，
-    # 不升级，按原有的"告警"级别处理
-    #
-    # 2026-11-13修：这里之前一直查aliyun_download_dir(bindfs，实测比直连慢
-    # 1000倍)，跟_trigger_download早就改用aliyun_scan_dir不一致——这条
-    # 慢路径在重启瞬间(scan/aliyun_scan同时next_run_time=now抢资源)容易
-    # 查超时/变慢，被误判成"本地也丢了"，升级成不该有的严重告警。改成跟
-    # _trigger_download一样优先用aliyun_scan_dir(同一份物理文件的直连路径)
-    severe = False
-    if missing_entries:
-        scan_dir = settings.aliyun_scan_dir or settings.aliyun_download_dir
-        locally_missing = await asyncio.to_thread(
-            _missing_local_files, folder, missing_entries, Path(scan_dir)
-        )
-        severe = len(locally_missing) > 0
-
-    session.add(AliyunSyncEvent(
-        event_type="issue",
-        issue_type="file_deleted",
-        cloud_folder_id=folder["cloud_folder_id"],
-        cloud_folder_path=folder_path,
-        videos=[{"name": name} for name in missing_names],
-        notified_at=datetime.now(timezone.utc),
-    ))
-    detail = "、".join(missing_names) if missing_names else "(具体文件名对比不出来，可能是历史记录不足)"
-    emoji, level_word = ("🚨", "严重告警") if severe else ("⚠️", "告警")
-    print(f"[aliyun] 完成后检测到文件被删除({level_word})：{folder_path}，疑似丢失：{detail}", flush=True)
-    await send_feishu_message(
-        f"{PREFIX_ALIYUN} {emoji} {level_word}：已判定完成的文件夹里有文件不见了：{folder_path}，疑似被删除：{detail}"
-    )
-
-
 async def _handle_local_files_missing(
     session: AsyncSession, folder: dict[str, Any], missing: list[dict[str, Any]]
 ) -> None:
@@ -902,7 +841,7 @@ async def _process_folder(session: AsyncSession, cli: PdsCli, folder: dict[str, 
         # 查一下(走NAS网络IO，丢进线程池)，缺了就报警(不自动修复，见
         # _handle_local_files_missing)
         #
-        # 2026-11-13修：同_handle_possible_deletion，查的路径改成
+        # 2026-11-13修：查的路径改成
         # aliyun_scan_dir(直连，跟_trigger_download一致)，不再用慢速的
         # aliyun_download_dir(bindfs)——之前每次重启(aliyun_scan同样
         # next_run_time=now)都固定在这几个"云端还活着"的文件夹上误报
@@ -917,8 +856,11 @@ async def _process_folder(session: AsyncSession, cli: PdsCli, folder: dict[str, 
         return
     if file_count > previous.file_count or size_bytes > previous.size_bytes:
         await _handle_reupload(session, cli, folder, file_entries, ready_event)
-    else:
-        await _handle_possible_deletion(session, folder, file_entries)
+    # 2026-12-16删：云端变小/文件减少不再单独报警(file_deleted)——阿里云
+    # 本来就是中转盘，确认下载完之后主动清空云端腾空间是正常操作，不是
+    # 异常，之前这里不分青红皂白都报警纯粹是噪音(跟人确认过)。本地磁盘
+    # 这边会不会真的丢东西，由_handle_local_files_missing在下一次"云端
+    # 没变"的心跳里独立查，不依赖这里再做一次判断。
 
 
 async def _detect_removed_folders(session: AsyncSession, current_folder_ids: set[str]) -> None:
@@ -926,8 +868,8 @@ async def _detect_removed_folders(session: AsyncSession, current_folder_ids: set
     云端删掉释放PDS空间(企业空间容量有限，实测已经接近用满)，这不是异常，
     不需要飞书提醒，只log/print留个记录即可。
 
-    _handle_possible_deletion检测的是"文件夹还在，里面部分文件被删了"；
-    这个函数检测的是另一种情况——文件夹整个消失，run_aliyun_scan每次心跳
+    这个函数检测的是"文件夹整个消失"(部分文件减少不再单独检测，见
+    2026-12-16那条改动说明)——run_aliyun_scan每次心跳
     是从云端根目录现场重新遍历，文件夹整个被删掉后会直接从遍历结果里
     消失，_process_folder根本不会被调用，之前完全没有代码路径能发现这个
     情况。只在第一次发现"消失"时记一次(写issue事件去重)，不会每6小时
@@ -958,6 +900,62 @@ async def _detect_removed_folders(session: AsyncSession, current_folder_ids: set
         ))
 
 
+async def _detect_vanished_pending_folders(session: AsyncSession, current_folder_ids: set[str]) -> None:
+    """2026-12-16加，跟_detect_removed_folders是同一个思路、但针对完全
+    相反的严重程度：那个函数查的是"已经判定完成下载的文件夹整个消失"——
+    这是正常运维清理，不报警。这个函数查的是"还没判定完成(没有走完稳定期/
+    没下载过)的文件夹整个消失"——这份内容从来没有被我们真正保存下来过，
+    一旦云端这边也没了，就是真的彻底丢失，不是运维清理，需要人工介入
+    确认(飞书报警，不是只log)。
+
+    背景(2026-12-16跟用户讨论)：看板上出现过一个文件夹"稳定时长"涨到
+    1000+小时还没触发下载——排查发现是这个文件夹早就从云端消失了(最后
+    一次被扫到是41天前)，但"稳定了多久"这个计算公式只看"距离上次变化
+    过了多久"，根本没检查"最近是不是真的还扫得到"，一个真的消失的文件夹
+    跟一个"一直很稳定没人动"的文件夹，在那个公式眼里长得一模一样。这个
+    函数就是补这个检测缺口的。
+
+    判定"待处理"的标准：aliyun_folder_scans里出现过(说明曾经被当成合法
+    会话文件夹监控过)，但没有对应的folder_ready事件(没下载完成过)——跟
+    上面completed集合互斥。dedup方式跟folder_removed_from_cloud一样，
+    只要曾经报过一次(不分已忽略/未忽略)就不重复报，忽略之后如果这个
+    cloud_folder_id真的又重新出现在云端(新上传覆盖同名文件夹，file_id
+    会变成新的，走的是全新的监控流程，不会复用这条旧issue)，不会有歧义。"""
+    pending_ids_result = await session.execute(
+        select(AliyunFolderScan.cloud_folder_id, AliyunFolderScan.cloud_folder_path)
+        .distinct(AliyunFolderScan.cloud_folder_id)
+        .order_by(AliyunFolderScan.cloud_folder_id, AliyunFolderScan.scanned_at.desc())
+    )
+    all_known = {row.cloud_folder_id: row.cloud_folder_path for row in pending_ids_result.all()}
+
+    ready_result = await session.execute(
+        select(AliyunSyncEvent.cloud_folder_id).where(AliyunSyncEvent.event_type == "folder_ready")
+    )
+    ready_ids = {row.cloud_folder_id for row in ready_result.all()}
+
+    for cloud_folder_id, cloud_folder_path in all_known.items():
+        if cloud_folder_id in ready_ids or cloud_folder_id in current_folder_ids:
+            continue
+        already_noted = await _latest_issue_event(session, cloud_folder_id, "pending_folder_vanished")
+        if already_noted is not None:
+            continue
+        print(
+            f"[aliyun] 还没下载完成的文件夹整个从云端消失，疑似数据彻底丢失：{cloud_folder_path}",
+            flush=True,
+        )
+        session.add(AliyunSyncEvent(
+            event_type="issue",
+            issue_type="pending_folder_vanished",
+            cloud_folder_id=cloud_folder_id,
+            cloud_folder_path=cloud_folder_path,
+            notified_at=datetime.now(timezone.utc),
+        ))
+        await send_feishu_message(
+            f"{PREFIX_ALIYUN} 🚨 还没下载完成的文件夹整个从云端消失了，这份内容从来没有"
+            f"被保存下来过，疑似彻底丢失，需要人工确认：{cloud_folder_path}"
+        )
+
+
 async def run_aliyun_scan(session: AsyncSession) -> None:
     """完整跑一次：遍历全部drive，找出全部飞行会话文件夹，逐个记心跳、判断
     是否要下载/报警；命名错误的候选文件夹单独报警，不进入监控。
@@ -982,5 +980,6 @@ async def run_aliyun_scan(session: AsyncSession) -> None:
             await session.commit()
             folder_count += 1
     await _detect_removed_folders(session, current_folder_ids)
+    await _detect_vanished_pending_folders(session, current_folder_ids)
     await session.commit()
     print(f"[aliyun] 扫描完成: drive_count={len(drives)} folder_count={folder_count}", flush=True)

@@ -68,7 +68,7 @@ _FOLDERS_READY_QUERY = text("""
         WHERE event_type = 'issue'
             AND issue_type IN (
                 'reupload_after_complete', 'reupload_after_urgent_download',
-                'file_deleted', 'local_files_missing'
+                'local_files_missing'
             )
         GROUP BY cloud_folder_id
     )
@@ -175,14 +175,14 @@ async def list_folders_pending(session: AsyncSession = Depends(get_session)):
 # 最新20条)，原因有两个：
 # 1. folder_removed_from_cloud(下载完成后手动清理云端腾空间)是正常运维
 #    流程，不代表数据有问题(aliyun_sync.py里这个事件本来就是log-only，
-#    从不发飞书提醒)——跟reupload_after_complete/file_deleted/
-#    local_files_missing这几个真正的数据问题性质完全不同，混在一起报
-#    "最近异常"会让人以为出了很多问题，但其实只是正常清理。
+#    从不发飞书提醒)——跟reupload_after_complete/local_files_missing/
+#    pending_folder_vanished这几个真正的数据问题性质完全不同，混在一起
+#    报"最近异常"会让人以为出了很多问题，但其实只是正常清理。
 # 2. 如果不分开、只按时间取最新20条，一旦某几天清理了很多云端文件夹
 #    (folder_removed_from_cloud密集出现)，会把真正该关注的
-#    file_deleted/local_files_missing类问题挤出这20条之外、完全看不到——
-#    这是真实发生过的情况(2026-11-02)。分开查之后，"需要关注"这条不会
-#    被"正常清理"的噪音挤占名额。
+#    local_files_missing/pending_folder_vanished类问题挤出这20条之外、
+#    完全看不到——这是真实发生过的情况(2026-11-02)。分开查之后，"需要
+#    关注"这条不会被"正常清理"的噪音挤占名额。
 _RECENT_ATTENTION_ISSUES_QUERY = text("""
     SELECT DISTINCT ON (cloud_folder_id)
         cloud_folder_path, issue_type, created_at
@@ -190,7 +190,7 @@ _RECENT_ATTENTION_ISSUES_QUERY = text("""
     WHERE event_type = 'issue'
         AND issue_type IN (
             'reupload_after_complete', 'reupload_after_urgent_download',
-            'file_deleted', 'local_files_missing', 'invalid_session_name'
+            'local_files_missing', 'invalid_session_name', 'pending_folder_vanished'
         )
     ORDER BY cloud_folder_id, created_at DESC
     LIMIT 20

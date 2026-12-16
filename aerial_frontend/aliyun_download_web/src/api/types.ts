@@ -48,7 +48,9 @@ export interface PendingFolder {
   stable_hours: number | null;
   stable_scans: number;
   required_scans: number;
-  badge: null;
+  // 2026-12-16加：目前只有一种(pending_folder_vanished，长期扫不到疑似
+  // 彻底丢失)，跟ReadyFolder的badge是同一套渲染/忽略机制
+  badge: FolderBadge | null;
 }
 
 export interface ReadyFolder {

@@ -65,9 +65,13 @@ def _issue_label_and_detail(issue_type: str, videos: list[dict[str, Any]] | None
             f"这个文件夹是靠紧急下载直接入库的，没走满稳定期；入库后又有新文件上传"
             f"(本次涉及{len(videos)}个文件)，很可能当时抓到的是一份不完整的数据，建议核实",
         )
-    if issue_type == "file_deleted":
-        names = "、".join(str(v.get("name")) for v in videos[:10]) or "(文件名对比不出来)"
-        return ("云端文件被删", "warn", f"云端检测到文件被删除：{names}，需要确认是否为预期操作")
+    if issue_type == "pending_folder_vanished":
+        return (
+            "疑似彻底丢失",
+            "crit",
+            "这个文件夹还没走完稳定期、从没下载成功过，现在整个从云端消失了——"
+            "这份内容从来没有被保存下来过，需要人工确认是不是真的丢了",
+        )
     if issue_type == "local_files_missing":
         names = "、".join(str(v.get("name")) for v in videos[:10]) or "(文件名对比不出来)"
         return (
@@ -122,8 +126,22 @@ _READY_BADGE_QUERY = text("""
     WHERE event_type = 'issue'
         AND issue_type IN (
             'reupload_after_complete', 'reupload_after_urgent_download',
-            'file_deleted', 'local_files_missing'
+            'local_files_missing'
         )
+        AND acknowledged_at IS NULL
+    ORDER BY cloud_folder_id, created_at DESC
+""")
+
+# 2026-12-16加：pending(还没判定完成下载)的文件夹专用的角标查询，目前
+# 只有一种issue_type(pending_folder_vanished)，跟_READY_BADGE_QUERY分开
+# 写是因为两边关注的issue_type集合完全不重叠，合成一个查询反而要多传
+# 一堆不需要的issue_type进去，没有共享的价值。
+_PENDING_BADGE_QUERY = text("""
+    SELECT DISTINCT ON (cloud_folder_id)
+        cloud_folder_id, id, issue_type, videos, created_at
+    FROM aliyun_sync_events
+    WHERE event_type = 'issue'
+        AND issue_type IN ('pending_folder_vanished')
         AND acknowledged_at IS NULL
     ORDER BY cloud_folder_id, created_at DESC
 """)
@@ -173,6 +191,9 @@ async def get_dashboard(session: AsyncSession = Depends(get_session)):
             "badge": None,
         })
 
+    pending_badge_rows = (await session.execute(_PENDING_BADGE_QUERY)).mappings().all()
+    pending_badges_by_folder = {r["cloud_folder_id"]: r for r in pending_badge_rows}
+
     pending_rows = (await session.execute(_FOLDERS_PENDING_QUERY)).mappings().all()
     for r in pending_rows:
         stable_hours = r["stable_hours"]
@@ -180,6 +201,20 @@ async def get_dashboard(session: AsyncSession = Depends(get_session)):
             min(required_scans, int(stable_hours // ALIYUN_SCAN_INTERVAL_HOURS))
             if stable_hours is not None else 0
         )
+        pending_badge_row = pending_badges_by_folder.get(r["cloud_folder_id"])
+        pending_badge = None
+        if pending_badge_row is not None:
+            label, severity, detail = _issue_label_and_detail(
+                pending_badge_row["issue_type"], pending_badge_row["videos"]
+            )
+            pending_badge = {
+                "issue_id": pending_badge_row["id"],
+                "issue_type": pending_badge_row["issue_type"],
+                "severity": severity,
+                "label": label,
+                "detail": detail,
+                "created_at": pending_badge_row["created_at"],
+            }
         folders.append({
             "status": "pending",
             "cloud_folder_id": r["cloud_folder_id"],
@@ -187,7 +222,7 @@ async def get_dashboard(session: AsyncSession = Depends(get_session)):
             "stable_hours": round(stable_hours, 1) if stable_hours is not None else None,
             "stable_scans": stable_scans,
             "required_scans": required_scans,
-            "badge": None,
+            "badge": pending_badge,
         })
 
     badge_rows = (await session.execute(_READY_BADGE_QUERY)).mappings().all()

@@ -22,8 +22,8 @@ recent_issues_attention(真正的数据问题)/recent_issues_routine
 (folder_removed_from_cloud，下载完成后手动清云端，正常运维流程)两条：
 之前混在一起按时间取最新20条，模型会把"正常清理"也当成"异常"报出来
 (语气上渲染成问题，但其实不是)；而且如果某几天批量清理了很多云端
-文件夹，还会把真正该关注的file_deleted/local_files_missing类问题
-挤出这20条之外、完全看不到。
+文件夹，还会把真正该关注的local_files_missing/pending_folder_vanished
+类问题挤出这20条之外、完全看不到。
 
 返回JSON字符串(不是dict)：@beta_async_tool不会帮你把dict序列化成
 content block，返回裸dict会被Anthropic SDK的tool_result_content()

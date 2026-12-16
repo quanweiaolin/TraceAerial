@@ -416,7 +416,9 @@ function Row({
         <div className="path-cell">
           <span className="path">
             {folder.cloud_folder_path}
-            {folder.status === "ready" && folder.badge && <BadgeFlag badge={folder.badge} />}
+            {(folder.status === "ready" || folder.status === "pending") && folder.badge && (
+              <BadgeFlag badge={folder.badge} />
+            )}
           </span>
           <span className="meta">{metaLine(folder)}</span>
         </div>
@@ -518,9 +520,19 @@ function actionButtons(
   }
   if (folder.status === "pending") {
     return (
-      <button className="btn btn-sm btn-primary" onClick={() => onOpen("urgent")}>
-        紧急下载
-      </button>
+      <>
+        {folder.badge && (
+          <button
+            className="btn btn-sm"
+            onClick={() => onQuickAck(folder.badge!.issue_id, "已忽略：确认这个情况不需要处理")}
+          >
+            忽略
+          </button>
+        )}
+        <button className="btn btn-sm btn-primary" onClick={() => onOpen("urgent")}>
+          紧急下载
+        </button>
+      </>
     );
   }
   const badge = (folder as ReadyFolder).badge;
@@ -733,6 +745,11 @@ function DrawerPanel({
 
         {folder.status === "pending" && (
           <>
+            {folder.badge && (
+              <div className="diag-item" style={{ background: "var(--crit-soft)", color: "var(--crit-ink)" }}>
+                {folder.badge.label}：{folder.badge.detail}
+              </div>
+            )}
             <dl className="kv">
               <dt>稳定心跳</dt>
               <dd>
@@ -836,6 +853,15 @@ function DrawerPanel({
             <button className="btn" onClick={onClose}>
               取消
             </button>
+            {folder.badge && (
+              <button
+                className="btn"
+                disabled={busy}
+                onClick={() => onAcknowledge(folder.badge!.issue_id, undefined, "已忽略：确认这个情况不需要处理")}
+              >
+                忽略
+              </button>
+            )}
             <button className="btn btn-danger" disabled={busy} onClick={onUrgentDownload}>
               确认紧急下载
             </button>
