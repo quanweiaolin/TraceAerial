@@ -313,6 +313,12 @@ export default function App() {
       <div className={`scrim ${open ? "show" : ""}`} onClick={closeDrawer} />
       {open && (
         <DrawerPanel
+          // 2026-12-16修：没有key时，从一个invalid_name文件夹直接点开
+          // 另一个(不经过关闭)，React会复用同一个组件实例，DrawerPanel
+          // 内部用useState做初始值的newName不会重置——会把上一个文件夹
+          // 打的/带出来的名字，当成新文件夹的新名字提交，静默改错文件夹。
+          // 用cloud_folder_id当key，换文件夹时强制重新挂载，状态自然重置。
+          key={open.cloud_folder_id}
           folder={open}
           mode={drawerMode}
           busy={busy}
