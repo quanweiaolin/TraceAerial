@@ -90,7 +90,14 @@ export interface FolderChild {
   name: string;
 }
 
+export interface FolderFile {
+  file_id: string;
+  name: string;
+  size: number | null;
+}
+
 export interface FolderChildrenResponse {
   cloud_folder_id: string;
   children: FolderChild[];
+  files: FolderFile[];
 }

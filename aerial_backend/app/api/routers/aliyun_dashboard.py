@@ -392,14 +392,18 @@ async def reopen_issue(issue_id: int, session: AsyncSession = Depends(get_sessio
 
 @router.get("/folders/children")
 async def list_folder_children(cloud_folder_id: str):
-    """列出cloud_folder_id下的直接子文件夹(只要type='folder'的，不列文件)——
-    给看板的文件夹树形展开功能用(2026-12-16跟用户确认：只展开到子文件夹
-    层级，不展开到具体文件，够用且改动小)。复用_resolve_drive_id拿
-    drive_id、复用pds_sync.core现成的_paginate+ITEM_PROJECTION做翻页列目录，
-    跟inventory_drive扫全量用的是同一套底层调用，只是这里只探一层、
-    不递归。前端自己决定点开哪个子文件夹再调一次这个接口(懒加载，不是
-    一次性把整棵树拉回来——有的location底下文件夹很多，没必要主动去
-    探测没点开过的那部分)。"""
+    """列出cloud_folder_id下的直接子内容(文件夹+文件都列)——给看板的文件夹
+    树形展开功能用。2026-12-16最初跟用户确认"只展开到子文件夹层级"，后来
+    实测发现Mini/Air系列机型的会话文件夹本身直接装文件、没有子文件夹(见
+    aliyun_sync.py模块docstring)，这种情况下"只列文件夹"会导致点开什么
+    都看不到(显示"没有子文件夹"但其实一堆文件就在里面)——所以这版把文件
+    也列出来，文件夹和文件分开返回，前端分别渲染(文件夹可以继续点开，
+    文件是叶子节点，只展示名字+大小)。复用_resolve_drive_id拿drive_id、
+    复用pds_sync.core现成的_paginate+ITEM_PROJECTION做翻页列目录，跟
+    inventory_drive扫全量用的是同一套底层调用，只是这里只探一层、不递归。
+    前端自己决定点开哪个子文件夹再调一次这个接口(懒加载，不是一次性把
+    整棵树拉回来——有的location底下文件夹很多，没必要主动去探测没点开
+    过的那部分)。"""
     cli = _build_cli()
     try:
         drive_id = await asyncio.to_thread(_resolve_drive_id, cli, cloud_folder_id)
@@ -417,9 +421,18 @@ async def list_folder_children(cloud_folder_id: str):
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=f"调用阿里云CLI列目录失败：{exc}") from exc
 
-    children = [
+    folders = [
         {"file_id": str(it.get("file_id") or ""), "name": str(it.get("name") or "")}
         for it in items
         if it.get("type") == "folder"
     ]
-    return {"cloud_folder_id": cloud_folder_id, "children": children}
+    files = [
+        {
+            "file_id": str(it.get("file_id") or ""),
+            "name": str(it.get("name") or ""),
+            "size": it.get("size"),
+        }
+        for it in items
+        if it.get("type") != "folder"
+    ]
+    return {"cloud_folder_id": cloud_folder_id, "children": folders, "files": files}

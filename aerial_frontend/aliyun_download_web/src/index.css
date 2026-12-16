@@ -471,6 +471,9 @@ td { padding: 11px 16px; vertical-align: middle; }
 .tree-hint.err { color: var(--crit-ink); }
 .tree-empty { color: var(--text-faint); cursor: default; }
 .tree-empty:hover { background: transparent; }
+.tree-file { cursor: default; color: var(--text-muted); }
+.tree-file:hover { background: transparent; }
+.tree-file .tree-name { color: var(--text-muted); }
 
 @media (prefers-reduced-motion: reduce) {
   .drawer, .scrim, .stat, .btn, .toast, .tree-chevron { transition: none; }

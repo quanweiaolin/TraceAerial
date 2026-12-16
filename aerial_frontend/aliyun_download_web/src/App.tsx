@@ -576,6 +576,7 @@ function FolderTree({
 }) {
   const [expanded, setExpanded] = useState(false);
   const [children, setChildren] = useState<FolderChildrenResponse["children"] | null>(null);
+  const [files, setFiles] = useState<FolderChildrenResponse["files"] | null>(null);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
@@ -587,6 +588,7 @@ function FolderTree({
         `/aliyun/folders/children?cloud_folder_id=${encodeURIComponent(cloudFolderId)}`,
       );
       setChildren(res.children);
+      setFiles(res.files);
     } catch (e) {
       setErr(e instanceof ApiError ? e.message : "列目录失败");
     } finally {
@@ -623,19 +625,45 @@ function FolderTree({
       </div>
       {expanded && children && (
         <div className="tree-children">
-          {children.length === 0 ? (
+          {children.length === 0 && (files === null || files.length === 0) ? (
             <div className="tree-row tree-empty" style={{ paddingLeft: (depth + 1) * 16 }}>
-              (没有子文件夹)
+              (空文件夹)
             </div>
           ) : (
-            children.map((c) => (
-              <FolderTree key={c.file_id} cloudFolderId={c.file_id} name={c.name} depth={depth + 1} />
-            ))
+            <>
+              {children.map((c) => (
+                <FolderTree key={c.file_id} cloudFolderId={c.file_id} name={c.name} depth={depth + 1} />
+              ))}
+              {files &&
+                files.map((f) => (
+                  <div
+                    key={f.file_id}
+                    className="tree-row tree-file"
+                    style={{ paddingLeft: (depth + 1) * 16 + 14 }}
+                  >
+                    <span className="tree-name" title={f.name}>{f.name}</span>
+                    <span className="tree-hint">{formatSize(f.size)}</span>
+                  </div>
+                ))}
+            </>
           )}
         </div>
       )}
     </div>
   );
+}
+
+function formatSize(bytes: number | null): string {
+  if (bytes === null) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = bytes / 1024;
+  let i = 0;
+  while (value >= 1024 && i < units.length - 1) {
+    value /= 1024;
+    i += 1;
+  }
+  return `${value.toFixed(1)} ${units[i]}`;
 }
 
 function DrawerPanel({
