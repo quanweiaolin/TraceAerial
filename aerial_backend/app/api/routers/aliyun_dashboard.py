@@ -242,19 +242,28 @@ async def fix_folder_name(payload: FixFolderNameRequest, session: AsyncSession =
     except Exception as exc:  # noqa: BLE001  CLI失败原因多种多样(file_id不存在/网络)，原样透出给前端展示
         raise HTTPException(status_code=502, detail=f"调用阿里云CLI改名失败：{exc}") from exc
 
+    # 2026-12-16修：原来只acknowledge最新一条(.limit(1))，但_report_invalid_
+    # session_name只在新名字跟上一次报告的名字完全相同时才去重插入——同一个
+    # cloud_folder_id如果被改错过不止一次(比如连续改了两次都不合规范)，会
+    # 堆出好几条未acknowledge的记录。只标最新一条的话，_INVALID_NAME_QUERY
+    # 的DISTINCT ON会在这条被忽略后露出下一条更老的未acknowledge记录，改名
+    # 成功之后看板上这个文件夹还是会显示"命名错误"(红色)，跟这个接口自己的
+    # 文档意图("让看板立刻不再显示它，避免用户以为改名没生效")直接矛盾。
+    # 改成把这个cloud_folder_id下全部未acknowledge的invalid_session_name
+    # 记录一次性标掉，不止最新一条。
     result = await session.execute(
         select(AliyunSyncEvent)
         .where(AliyunSyncEvent.cloud_folder_id == payload.cloud_folder_id)
         .where(AliyunSyncEvent.event_type == "issue")
         .where(AliyunSyncEvent.issue_type == "invalid_session_name")
         .where(AliyunSyncEvent.acknowledged_at.is_(None))
-        .order_by(AliyunSyncEvent.created_at.desc())
-        .limit(1)
     )
-    issue = result.scalar_one_or_none()
-    if issue is not None:
-        issue.acknowledged_at = datetime.now(timezone.utc)
-        issue.acknowledged_note = f"已改名为 {payload.new_name}，等待下次心跳重新识别"
+    issues = result.scalars().all()
+    if issues:
+        now = datetime.now(timezone.utc)
+        for issue in issues:
+            issue.acknowledged_at = now
+            issue.acknowledged_note = f"已改名为 {payload.new_name}，等待下次心跳重新识别"
         await session.commit()
 
     return {
