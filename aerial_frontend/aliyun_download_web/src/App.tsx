@@ -4,6 +4,7 @@ import type {
   DashboardFolder,
   DashboardResponse,
   FixFolderNameResponse,
+  FolderChildrenResponse,
   IgnoredFolder,
   InvalidNameFolder,
   PendingFolder,
@@ -545,6 +546,60 @@ function actionButtons(
   return <span className="stab-label" style={{ color: "var(--text-faint)" }}>—</span>;
 }
 
+// 2026-12-16加：文件夹树形展开，跟代码编辑器的文件树一个用法——点一下
+// 展开子文件夹，再点一下收起；懒加载(点开才调接口拿这一层的子文件夹，
+// 不会一次性把整棵树拉下来)，缓存在自己的state里(expanded state展开
+// 后再收起不会丢缓存，重新点开不用再请求一次)。只展开到子文件夹层级，
+// 不列具体文件(2026-12-16跟用户确认过，够用且后端/前端改动都小)。
+function FolderTree({ cloudFolderId, name, depth }: { cloudFolderId: string; name: string; depth: number }) {
+  const [expanded, setExpanded] = useState(false);
+  const [children, setChildren] = useState<FolderChildrenResponse["children"] | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  async function toggle() {
+    if (!expanded && children === null && !loading) {
+      setLoading(true);
+      setErr(null);
+      try {
+        const res = await apiFetch<FolderChildrenResponse>(
+          `/aliyun/folders/children?cloud_folder_id=${encodeURIComponent(cloudFolderId)}`,
+        );
+        setChildren(res.children);
+      } catch (e) {
+        setErr(e instanceof ApiError ? e.message : "列目录失败");
+      } finally {
+        setLoading(false);
+      }
+    }
+    setExpanded((v) => !v);
+  }
+
+  return (
+    <div className="tree-node">
+      <div className="tree-row" style={{ paddingLeft: depth * 16 }} onClick={toggle}>
+        <span className={`tree-chevron ${expanded ? "open" : ""}`}>▶</span>
+        <span className="tree-name">{name}</span>
+        {loading && <span className="tree-hint">加载中…</span>}
+        {err && <span className="tree-hint err">{err}</span>}
+      </div>
+      {expanded && children && (
+        <div className="tree-children">
+          {children.length === 0 ? (
+            <div className="tree-row tree-empty" style={{ paddingLeft: (depth + 1) * 16 }}>
+              (没有子文件夹)
+            </div>
+          ) : (
+            children.map((c) => (
+              <FolderTree key={c.file_id} cloudFolderId={c.file_id} name={c.name} depth={depth + 1} />
+            ))
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function DrawerPanel({
   folder,
   mode,
@@ -589,6 +644,17 @@ function DrawerPanel({
       </div>
 
       <div className="drawer-body">
+        <div>
+          <div className="section-title">文件夹结构</div>
+          <div className="tree-root">
+            <FolderTree
+              cloudFolderId={folder.cloud_folder_id}
+              name={sessionNameOf(folder.cloud_folder_path)}
+              depth={0}
+            />
+          </div>
+        </div>
+
         {(folder.status === "invalid_name" || folder.status === "ignored") && (
           <>
             {folder.status === "ignored" && folder.ignore_note && (

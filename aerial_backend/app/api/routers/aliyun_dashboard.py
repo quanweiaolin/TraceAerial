@@ -37,7 +37,7 @@ from app.models import AliyunSyncEvent
 from app.services.aliyun_sync import ALIYUN_SCAN_INTERVAL_HOURS, _build_cli
 from app.services.session_naming import SESSION_FOLDER_RE, diagnose_session_folder_name
 
-from pds_sync.core import PdsError, list_drives
+from pds_sync.core import ITEM_PROJECTION, PdsError, _paginate, list_drives
 
 router = APIRouter(prefix="/aliyun", tags=["aliyun"])
 
@@ -353,3 +353,38 @@ async def reopen_issue(issue_id: int, session: AsyncSession = Depends(get_sessio
     issue.acknowledged_note = None
     await session.commit()
     return {"status": "reopened", "issue_id": issue_id}
+
+
+@router.get("/folders/children")
+async def list_folder_children(cloud_folder_id: str):
+    """列出cloud_folder_id下的直接子文件夹(只要type='folder'的，不列文件)——
+    给看板的文件夹树形展开功能用(2026-12-16跟用户确认：只展开到子文件夹
+    层级，不展开到具体文件，够用且改动小)。复用_resolve_drive_id拿
+    drive_id、复用pds_sync.core现成的_paginate+ITEM_PROJECTION做翻页列目录，
+    跟inventory_drive扫全量用的是同一套底层调用，只是这里只探一层、
+    不递归。前端自己决定点开哪个子文件夹再调一次这个接口(懒加载，不是
+    一次性把整棵树拉回来——有的location底下文件夹很多，没必要主动去
+    探测没点开过的那部分)。"""
+    cli = _build_cli()
+    try:
+        drive_id = await asyncio.to_thread(_resolve_drive_id, cli, cloud_folder_id)
+        items = await asyncio.to_thread(
+            _paginate,
+            cli,
+            [
+                "list-file",
+                "--drive-id", drive_id,
+                "--parent-file-id", cloud_folder_id,
+                "--limit", "100",
+                "--cli-query", ITEM_PROJECTION,
+            ],
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"调用阿里云CLI列目录失败：{exc}") from exc
+
+    children = [
+        {"file_id": str(it.get("file_id") or ""), "name": str(it.get("name") or "")}
+        for it in items
+        if it.get("type") == "folder"
+    ]
+    return {"cloud_folder_id": cloud_folder_id, "children": children}

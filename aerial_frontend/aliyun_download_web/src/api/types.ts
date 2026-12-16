@@ -82,3 +82,13 @@ export interface FixFolderNameResponse {
   new_name: string;
   message: string;
 }
+
+export interface FolderChild {
+  file_id: string;
+  name: string;
+}
+
+export interface FolderChildrenResponse {
+  cloud_folder_id: string;
+  children: FolderChild[];
+}
