@@ -215,8 +215,13 @@ async def get_dashboard(session: AsyncSession = Depends(get_session)):
                 "detail": detail,
                 "created_at": pending_badge_row["created_at"],
             }
+        # 2026-12-16加：疑似彻底丢失的文件夹不再归到"监控中"(pending)——
+        # 这种文件夹云端已经没了，"紧急下载"这个动作对它完全没有意义(没有
+        # 云端内容可下载)，继续显示"监控中"+"紧急下载"按钮会误导人去点一个
+        # 注定失败的操作。单独给一个status="vanished"，前端据此不展示
+        # 紧急下载相关的UI，只给"忽略"。
         folders.append({
-            "status": "pending",
+            "status": "vanished" if pending_badge is not None else "pending",
             "cloud_folder_id": r["cloud_folder_id"],
             "cloud_folder_path": r["cloud_folder_path"],
             "stable_hours": round(stable_hours, 1) if stable_hours is not None else None,
@@ -419,6 +424,13 @@ async def list_folder_children(cloud_folder_id: str):
             ],
         )
     except Exception as exc:  # noqa: BLE001
+        # 2026-12-16加：这个file_id在阿里云那边真的查不到(被删/被覆盖)是
+        # 生产环境里常见、预期内的情况(尤其是pending_folder_vanished那批)，
+        # 不是真的调用出错——给个干净的提示，不是把CLI原始报错(一长串
+        # SDKError堆栈)糊给用户看。只识别这一种明确的"not found"错误码，
+        # 其他错误(网络/鉴权/超时等)照样原样透出，不要连真正的故障都吞掉。
+        if "NotFound.ParentFileId" in str(exc) or "NotFound.File" in str(exc):
+            raise HTTPException(status_code=404, detail="云上无对应文件夹(可能已被删除或覆盖)") from exc
         raise HTTPException(status_code=502, detail=f"调用阿里云CLI列目录失败：{exc}") from exc
 
     folders = [

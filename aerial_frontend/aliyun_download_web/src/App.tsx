@@ -10,6 +10,7 @@ import type {
   PendingFolder,
   ReadyFolder,
   UrgentDownloadResponse,
+  VanishedFolder,
 } from "./api/types";
 
 // 跟后端 app/services/session_naming.py 的 SESSION_FOLDER_RE 完全对应，
@@ -21,21 +22,24 @@ const NAME_RE = new RegExp(
   `^[a-z]+_[a-z0-9]+_(${DEVICE_WHITELIST.join("|")})_\\d+m_[a-z]+_\\d{8}$`,
 );
 
-type Filter = "all" | "invalid_name" | "ignored" | "pending" | "ready";
+type Filter = "all" | "invalid_name" | "ignored" | "pending" | "vanished" | "ready";
 
 const STATUS_LABEL: Record<Exclude<Filter, "all">, string> = {
   invalid_name: "命名错误",
   ignored: "已忽略",
   pending: "监控中",
+  vanished: "云端文件丢失",
   ready: "已下载",
 };
 
-const STATUS_TIP: Record<"invalid_name" | "ignored" | "pending" | "ready", string> = {
+const STATUS_TIP: Record<"invalid_name" | "ignored" | "pending" | "vanished" | "ready", string> = {
   invalid_name:
     "文件夹名不符合 city_site_drone_height_person_date 规范，系统拒绝下载，需要改对云端文件夹名才会被重新识别",
   ignored:
     "人工标记为不需要处理(比如网盘上本来就不打算下载的内容)——随时可以重新监控或改名，不是永久的",
   pending: "云端内容连续若干次心跳都没变化，正在累计稳定期；满设定天数自动下载，也可以在这之前手动紧急下载",
+  vanished:
+    "这个文件夹还没走完稳定期、从没下载成功过，长期(多次心跳)扫不到了，云端大概率已经没有这个文件夹——内容疑似彻底丢失，紧急下载对它没有意义，只能确认情况后忽略",
   ready: "已经下载完成并扫描入库；如果角标亮起，说明入库之后这个文件夹又发生了别的情况",
 };
 
@@ -100,6 +104,7 @@ export default function App() {
       invalid_name: folders.filter((f) => f.status === "invalid_name").length,
       ignored: folders.filter((f) => f.status === "ignored").length,
       pending: folders.filter((f) => f.status === "pending").length,
+      vanished: folders.filter((f) => f.status === "vanished").length,
       ready: folders.filter((f) => f.status === "ready").length,
       readyWithBadge: folders.filter((f) => f.status === "ready" && (f as ReadyFolder).badge).length,
     }),
@@ -273,6 +278,18 @@ export default function App() {
           <span className="sub">累计稳定心跳中</span>
         </button>
         <button
+          className="stat crit"
+          aria-pressed={filter === "vanished"}
+          onClick={() => setFilter("vanished")}
+        >
+          <span className="stat-top">
+            <span className="dot" />
+            <span className="label">云端文件丢失</span>
+          </span>
+          <span className="num">{counts.vanished}</span>
+          <span className="sub">长期扫不到，疑似彻底丢失</span>
+        </button>
+        <button
           className="stat ok"
           aria-pressed={filter === "ready"}
           onClick={() => setFilter("ready")}
@@ -375,8 +392,15 @@ export default function App() {
   );
 }
 
-function Pill({ status }: { status: "invalid_name" | "ignored" | "pending" | "ready" }) {
-  const cls = status === "invalid_name" ? "crit" : status === "ignored" ? "muted" : status === "pending" ? "warn" : "ok";
+function Pill({ status }: { status: "invalid_name" | "ignored" | "pending" | "vanished" | "ready" }) {
+  const cls =
+    status === "invalid_name" || status === "vanished"
+      ? "crit"
+      : status === "ignored"
+        ? "muted"
+        : status === "pending"
+          ? "warn"
+          : "ok";
   return (
     <span className={`pill ${cls} tip`} data-tip={STATUS_TIP[status]}>
       <span className="dot" />
@@ -408,7 +432,18 @@ function Row({
   onQuickReopen: (issueId: number) => void;
 }) {
   return (
-    <tr className={isOpen ? "is-open" : ""} onClick={() => onOpen(folder.status === "invalid_name" || folder.status === "ignored" ? "rename" : folder.status === "pending" ? "urgent" : "view")}>
+    <tr
+      className={isOpen ? "is-open" : ""}
+      onClick={() =>
+        onOpen(
+          folder.status === "invalid_name" || folder.status === "ignored"
+            ? "rename"
+            : folder.status === "pending"
+              ? "urgent"
+              : "view",
+        )
+      }
+    >
       <td>
         <Pill status={folder.status} />
       </td>
@@ -416,7 +451,7 @@ function Row({
         <div className="path-cell">
           <span className="path">
             {folder.cloud_folder_path}
-            {(folder.status === "ready" || folder.status === "pending") && folder.badge && (
+            {(folder.status === "ready" || folder.status === "vanished") && folder.badge && (
               <BadgeFlag badge={folder.badge} />
             )}
           </span>
@@ -439,11 +474,12 @@ function metaLine(folder: DashboardFolder): string {
   if (folder.status === "pending") {
     return folder.stable_hours !== null ? `已稳定 ${folder.stable_hours} 小时` : "刚开始监控";
   }
+  if (folder.status === "vanished") return "点击查看详情，可以忽略";
   return "点击查看入库明细";
 }
 
 function progressCell(folder: DashboardFolder) {
-  if (folder.status === "pending") {
+  if (folder.status === "pending" || folder.status === "vanished") {
     const p = folder as PendingFolder;
     const pct = Math.min(100, Math.round((p.stable_scans / p.required_scans) * 100));
     return (
@@ -520,19 +556,16 @@ function actionButtons(
   }
   if (folder.status === "pending") {
     return (
-      <>
-        {folder.badge && (
-          <button
-            className="btn btn-sm"
-            onClick={() => onQuickAck(folder.badge!.issue_id, "已忽略：确认这个情况不需要处理")}
-          >
-            忽略
-          </button>
-        )}
-        <button className="btn btn-sm btn-primary" onClick={() => onOpen("urgent")}>
-          紧急下载
-        </button>
-      </>
+      <button className="btn btn-sm btn-primary" onClick={() => onOpen("urgent")}>
+        紧急下载
+      </button>
+    );
+  }
+  if (folder.status === "vanished") {
+    return (
+      <button className="btn btn-sm" onClick={() => onQuickAck(folder.badge.issue_id, "已忽略：确认这个情况不需要处理")}>
+        忽略
+      </button>
     );
   }
   const badge = (folder as ReadyFolder).badge;
@@ -773,11 +806,6 @@ function DrawerPanel({
 
         {folder.status === "pending" && (
           <>
-            {folder.badge && (
-              <div className="diag-item" style={{ background: "var(--crit-soft)", color: "var(--crit-ink)" }}>
-                {folder.badge.label}：{folder.badge.detail}
-              </div>
-            )}
             <dl className="kv">
               <dt>稳定心跳</dt>
               <dd>
@@ -793,6 +821,22 @@ function DrawerPanel({
                 触发后飞书会收到"🚨 紧急下载开始"的通知，完成/失败也会再发一条。
               </div>
             </div>
+          </>
+        )}
+
+        {folder.status === "vanished" && (
+          <>
+            <div className="diag-item" style={{ background: "var(--crit-soft)", color: "var(--crit-ink)" }}>
+              {folder.badge.label}：{folder.badge.detail}
+            </div>
+            <dl className="kv">
+              <dt>曾经稳定心跳</dt>
+              <dd>
+                {folder.stable_scans} / {folder.required_scans ?? requiredScans}
+              </dd>
+              <dt>距上次变化</dt>
+              <dd>{folder.stable_hours !== null ? `${folder.stable_hours} 小时` : "—"}</dd>
+            </dl>
           </>
         )}
 
@@ -881,17 +925,22 @@ function DrawerPanel({
             <button className="btn" onClick={onClose}>
               取消
             </button>
-            {folder.badge && (
-              <button
-                className="btn"
-                disabled={busy}
-                onClick={() => onAcknowledge(folder.badge!.issue_id, undefined, "已忽略：确认这个情况不需要处理")}
-              >
-                忽略
-              </button>
-            )}
             <button className="btn btn-danger" disabled={busy} onClick={onUrgentDownload}>
               确认紧急下载
+            </button>
+          </>
+        )}
+        {folder.status === "vanished" && (
+          <>
+            <button className="btn" onClick={onClose}>
+              关闭
+            </button>
+            <button
+              className="btn btn-primary"
+              disabled={busy}
+              onClick={() => onAcknowledge(folder.badge.issue_id, undefined, "已忽略：确认这个情况不需要处理")}
+            >
+              忽略
             </button>
           </>
         )}
