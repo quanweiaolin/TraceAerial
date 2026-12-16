@@ -462,12 +462,12 @@ td { padding: 11px 16px; vertical-align: middle; }
 .toast.err { background: var(--crit); color: #fff; }
 
 .tree-root { font-family: var(--mono); font-size: 12.5px; border: 1px solid var(--border); border-radius: 8px; padding: 6px 0; max-height: 260px; overflow-y: auto; }
-.tree-row { display: flex; align-items: center; gap: 6px; padding: 4px 10px; cursor: pointer; user-select: none; }
+.tree-row { display: flex; align-items: center; gap: 6px; padding: 4px 10px; cursor: pointer; user-select: none; min-width: 0; }
 .tree-row:hover { background: var(--surface-sunken); }
-.tree-chevron { display: inline-block; font-size: 9px; color: var(--text-faint); transition: transform 0.12s ease; }
+.tree-chevron { display: inline-block; flex: none; font-size: 9px; color: var(--text-faint); transition: transform 0.12s ease; }
 .tree-chevron.open { transform: rotate(90deg); }
-.tree-name { color: var(--text); word-break: break-all; }
-.tree-hint { font-size: 11px; color: var(--text-faint); }
+.tree-name { flex: 1 1 auto; min-width: 0; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tree-hint { flex: none; font-size: 11px; color: var(--text-faint); }
 .tree-hint.err { color: var(--crit-ink); }
 .tree-empty { color: var(--text-faint); cursor: default; }
 .tree-empty:hover { background: transparent; }

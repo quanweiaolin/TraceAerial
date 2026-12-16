@@ -333,7 +333,7 @@ export default function App() {
                       setOpenId(rowKey(f));
                       setDrawerMode(mode);
                     }}
-                    onQuickAck={(issueId, msg) => doAcknowledge(issueId, undefined, msg)}
+                    onQuickAck={(issueId, msg) => doAcknowledge(issueId, msg, msg)}
                     onQuickReopen={(issueId) => doReopen(issueId)}
                   />
                 ))}
@@ -551,26 +551,52 @@ function actionButtons(
 // 不会一次性把整棵树拉下来)，缓存在自己的state里(expanded state展开
 // 后再收起不会丢缓存，重新点开不用再请求一次)。只展开到子文件夹层级，
 // 不列具体文件(2026-12-16跟用户确认过，够用且后端/前端改动都小)。
-function FolderTree({ cloudFolderId, name, depth }: { cloudFolderId: string; name: string; depth: number }) {
+function FolderTree({
+  cloudFolderId,
+  name,
+  depth,
+  autoExpand,
+}: {
+  cloudFolderId: string;
+  name: string;
+  depth: number;
+  autoExpand?: boolean;
+}) {
   const [expanded, setExpanded] = useState(false);
   const [children, setChildren] = useState<FolderChildrenResponse["children"] | null>(null);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
+  const fetchChildren = useCallback(async () => {
+    setLoading(true);
+    setErr(null);
+    try {
+      const res = await apiFetch<FolderChildrenResponse>(
+        `/aliyun/folders/children?cloud_folder_id=${encodeURIComponent(cloudFolderId)}`,
+      );
+      setChildren(res.children);
+    } catch (e) {
+      setErr(e instanceof ApiError ? e.message : "列目录失败");
+    } finally {
+      setLoading(false);
+    }
+  }, [cloudFolderId]);
+
+  // 2026-12-16加：根节点(抽屉刚打开那个文件夹本身)一开始就自动展开一次，
+  // 不用先点一下才看到第一层子文件夹——用户反馈"展开时候最好在界面一
+  // 开始就能展开"。子节点保持懒加载(点了才展开)，不跟着一起自动展开，
+  // 不然深层级会一次性把一堆层级全展开、变相失去了懒加载的意义。
+  useEffect(() => {
+    if (autoExpand) {
+      setExpanded(true);
+      fetchChildren();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoExpand]);
+
   async function toggle() {
     if (!expanded && children === null && !loading) {
-      setLoading(true);
-      setErr(null);
-      try {
-        const res = await apiFetch<FolderChildrenResponse>(
-          `/aliyun/folders/children?cloud_folder_id=${encodeURIComponent(cloudFolderId)}`,
-        );
-        setChildren(res.children);
-      } catch (e) {
-        setErr(e instanceof ApiError ? e.message : "列目录失败");
-      } finally {
-        setLoading(false);
-      }
+      await fetchChildren();
     }
     setExpanded((v) => !v);
   }
@@ -579,7 +605,7 @@ function FolderTree({ cloudFolderId, name, depth }: { cloudFolderId: string; nam
     <div className="tree-node">
       <div className="tree-row" style={{ paddingLeft: depth * 16 }} onClick={toggle}>
         <span className={`tree-chevron ${expanded ? "open" : ""}`}>▶</span>
-        <span className="tree-name">{name}</span>
+        <span className="tree-name" title={name}>{name}</span>
         {loading && <span className="tree-hint">加载中…</span>}
         {err && <span className="tree-hint err">{err}</span>}
       </div>
@@ -648,9 +674,11 @@ function DrawerPanel({
           <div className="section-title">文件夹结构</div>
           <div className="tree-root">
             <FolderTree
+              key={folder.cloud_folder_id}
               cloudFolderId={folder.cloud_folder_id}
               name={sessionNameOf(folder.cloud_folder_path)}
               depth={0}
+              autoExpand
             />
           </div>
         </div>
