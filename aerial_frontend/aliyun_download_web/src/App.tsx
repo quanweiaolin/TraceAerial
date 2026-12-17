@@ -9,6 +9,7 @@ import type {
   InvalidNameFolder,
   PendingFolder,
   ReadyFolder,
+  StorageUsage,
   UrgentDownloadResponse,
   VanishedFolder,
 } from "./api/types";
@@ -228,6 +229,8 @@ export default function App() {
 
       {error && <div className="error-state">{error}（60秒后会自动重试，也可以点"刷新"）</div>}
 
+      {data?.storage && <StorageBar storage={data.storage} />}
+
       <section className="summary">
         <button
           className="stat all"
@@ -387,6 +390,27 @@ export default function App() {
             <span>{t.text}</span>
           </div>
         ))}
+      </div>
+    </div>
+  );
+}
+
+// 2026-12-17加：网盘用量进度条，放在所有状态统计之前——60%以下绿色，
+// 80%以下黄色，90%以下/以上红色(根用户确认的三档阈值)。storage为null
+// (阿里云API一次性调用失败)时App.tsx那边已经不渲染这个组件，这里不用
+// 再处理null。
+function StorageBar({ storage }: { storage: StorageUsage }) {
+  const level = storage.percent < 60 ? "ok" : storage.percent < 80 ? "warn" : "crit";
+  return (
+    <div className="storage-bar-wrap">
+      <div className="storage-bar-head">
+        <span className="storage-bar-label">阿里云存储占比</span>
+        <span className={`storage-bar-pct ${level}`}>
+          {storage.percent}%（{formatSize(storage.used_size)} / {formatSize(storage.total_size)}）
+        </span>
+      </div>
+      <div className="storage-bar-track">
+        <span className={`storage-bar-fill ${level}`} style={{ width: `${Math.min(100, storage.percent)}%` }} />
       </div>
     </div>
   );

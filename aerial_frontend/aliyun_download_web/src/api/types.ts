@@ -77,10 +77,19 @@ export interface ReadyFolder {
 
 export type DashboardFolder = InvalidNameFolder | IgnoredFolder | PendingFolder | VanishedFolder | ReadyFolder;
 
+// 2026-12-17加：网盘用量，拿不到(阿里云API一次性调用失败)时是null，
+// 前端对应不渲染这块，不是报错
+export interface StorageUsage {
+  used_size: number;
+  total_size: number;
+  percent: number;
+}
+
 export interface DashboardResponse {
   stable_hours_threshold: number;
   required_scans: number;
   folders: DashboardFolder[];
+  storage: StorageUsage | null;
 }
 
 export interface UrgentDownloadResponse {

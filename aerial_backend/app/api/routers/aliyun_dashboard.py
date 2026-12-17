@@ -257,7 +257,32 @@ async def get_dashboard(session: AsyncSession = Depends(get_session)):
             "badge": badge,
         })
 
-    return {"stable_hours_threshold": stable_hours_threshold, "required_scans": required_scans, "folders": folders}
+    # 2026-12-17加：网盘用量——list_drives本来就带total_size/used_size，
+    # 跟_resolve_drive_id同一个"账号下只有1个drive"的前提，不用额外探测。
+    # 阿里云API调用失败(网络抖动/CLI超时)不该把整个看板拖垮，拿不到就
+    # 返回null，前端对应不渲染这个进度条，不是报错。
+    storage = None
+    try:
+        cli = _build_cli()
+        drives = await asyncio.to_thread(list_drives, cli, settings.aliyun_spaces)
+        if len(drives) == 1:
+            total_size = drives[0].get("total_size")
+            used_size = drives[0].get("used_size")
+            if isinstance(total_size, (int, float)) and total_size > 0 and isinstance(used_size, (int, float)):
+                storage = {
+                    "used_size": used_size,
+                    "total_size": total_size,
+                    "percent": round(used_size / total_size * 100, 1),
+                }
+    except Exception:  # noqa: BLE001
+        storage = None
+
+    return {
+        "stable_hours_threshold": stable_hours_threshold,
+        "required_scans": required_scans,
+        "folders": folders,
+        "storage": storage,
+    }
 
 
 class FixFolderNameRequest(BaseModel):
